@@ -33,8 +33,11 @@ python main.py paper run 2330    # 單檔：更新資料 → council → 虛擬�
 python main.py paper run --all   # 整個 watchlist（5 檔 ≈ 50 次 LLM 呼叫/天）
 python main.py paper status     # 模擬帳戶現況
 
-# 8. 儀表板
-streamlit run dashboard/app.py   # 模擬帳戶/決策鏈（含辯論全文）/Agent 報告
+# 8. 網頁介面（主要使用方式）
+streamlit run dashboard/app.py
+# 🔍 個股分析：輸入任意台股代號 → K線圖 + AI 評分卡 + 操作建議（進場/目標/停損）+ 短期方向預測
+#    「快速技術分析」約 30 秒（1 次 LLM 呼叫）；「完整 AI 決策」約 3-4 分鐘（四分析師+辯論+風控）
+# 另有：模擬帳戶 / 決策鏈（含辯論全文）/ Agent 報告
 ```
 
 一次 council 約 10 次 LLM 呼叫（4 分析師 + 預測 + 辯論 4 發言 + 經理），辯論回合數可在 `config.yaml` 的 `debate.rounds` 調整。

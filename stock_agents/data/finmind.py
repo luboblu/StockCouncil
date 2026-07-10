@@ -70,6 +70,17 @@ def fetch_benchmark(start_date: str, end_date: str | None = None) -> pd.DataFram
     return df
 
 
+def fetch_stock_name(stock_id: str) -> str:
+    """查詢股票中文名稱（查不到回傳空字串）"""
+    try:
+        df = fetch_dataset("TaiwanStockInfo", stock_id, "2020-01-01")
+        if not df.empty and "stock_name" in df.columns:
+            return str(df.iloc[0]["stock_name"])
+    except Exception:
+        pass
+    return ""
+
+
 def fetch_news(stock_id: str, days: int = 14) -> pd.DataFrame:
     """抓取近 N 天個股新聞（給新聞情緒分析師，不落地 DB）"""
     start = (dt.date.today() - dt.timedelta(days=days)).isoformat()
