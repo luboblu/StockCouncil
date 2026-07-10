@@ -1,81 +1,111 @@
-﻿# StockCouncil ??憭?Agent ?啗??瘙箇?蝟餌絞
+# StockCouncil — 多 Agent 台股投資決策系統
 
-靘 [閮?窟(PLAN.md) ??? Agent ?啗??蝟餌絞?????**Phase 1嚗??恣蝺??hase 2嚗??葦 Agent嚗hase 3嚗? Agent ??瘙箇?瘚?嚗?*??
-## 敹恍?憪?
+依照 [計畫書](PLAN.md) 開發的多 Agent 台股分析系統。目前完成 **Phase 1（資料管線）、Phase 2（分析師 Agent）、Phase 3（多 Agent 協作）、Phase 4（回測）、Phase 5（模擬交易）**。
+
+## 快速開始
+
 ```bash
-# 1. 摰?靘陷
+# 1. 安裝依賴
 pip install -r requirements.txt
 
-# 2. 閮剖??
+# 2. 設定金鑰
 copy .env.example .env
-# 蝺刻摩 .env嚗‵??ANTHROPIC_API_KEY嚗INMIND_TOKEN ?舫嚗?鞎餌隢????銝?嚗?
-# 3. ????Phase 1 撽嚗?python main.py fetch 2330        # ?啁???2 撟湔K + 鞎∪ + 蝐Ⅳ ??SQLite
-python main.py package 2330      # 瑼Ｚ?摰??鞈?????撌脩?憟踝?
+# 編輯 .env，填入 ANTHROPIC_API_KEY（FINMIND_TOKEN 可選，免費申請可提高速率上限）
 
-# 4. ?銵??嚗hase 2 撽嚗? API key嚗?python main.py analyze 2330
-python main.py analyze --all     # ?? config.yaml watchlist ??5 瑼蟡?
-# 5. 摰憭?Agent 瘙箇?瘚?嚗hase 3 撽嚗?python main.py council 2330      # ???葦撟唾? ???葫 ??憭征颲航? ??蝬? ??憸冽
+# 3. 抓資料（Phase 1 驗收）
+python main.py fetch 2330        # 台積電 2 年日K + 財報 + 籌碼 → SQLite
+python main.py package 2330      # 檢視完整分析資料包（指標已算好）
+
+# 4. 技術面分析（Phase 2 驗收，需 API key）
+python main.py analyze 2330
+python main.py analyze --all     # 分析 config.yaml watchlist 的 5 檔股票
+
+# 5. 完整多 Agent 決策流程（Phase 3 驗收）
+python main.py council 2330      # 四分析師平行 → 預測 → 多空辯論 → 經理 → 風控
 python main.py council --all
 
-# 6. 甇瑕?葫嚗hase 4嚗?python main.py backtest 2330 --strategy rule              # ???箸?蝑嚗? API 鞎鳴??瘙箇?
-python main.py backtest 2330 --strategy llm --months 6    # LLM ?銵蝑嚗??望捱蝑?甈∴??賣見?批?嚗?
-# 7. 璅⊥鈭斗?嚗hase 5嚗?python main.py paper run 2330    # ?格?嚗?啗?????council ???銝 ??Telegram ?冽
-python main.py paper run --all   # ?游?watchlist嚗? 瑼???50 甈?LLM ?澆/憭抬?
-python main.py paper status     # 璅⊥撣單?暹?
+# 6. 歷史回測（Phase 4）
+python main.py backtest 2330 --strategy rule              # 均線基準策略，免 API 費，逐日決策
+python main.py backtest 2330 --strategy llm --months 6    # LLM 技術面策略，每週決策一次（抽樣控制成本）
 
-# 8. ?銵冽
-streamlit run dashboard/app.py   # 璅⊥撣單/瘙箇????怨劑隢??/Agent ?勗?
+# 7. 模擬交易（Phase 5）
+python main.py paper run 2330    # 單檔：更新資料 → council → 虛擬下單 → Telegram 推播
+python main.py paper run --all   # 整個 watchlist（5 檔 ≈ 50 次 LLM 呼叫/天）
+python main.py paper status     # 模擬帳戶現況
+
+# 8. 儀表板
+streamlit run dashboard/app.py   # 模擬帳戶/決策鏈（含辯論全文）/Agent 報告
 ```
 
-銝甈?council 蝝?10 甈?LLM ?澆嚗? ??撣?+ ?葫 + 颲航? 4 ?潸? + 蝬?嚗?颲航????詨??`config.yaml` ??`debate.rounds` 隤踵??
-## 撠?蝯?
+一次 council 約 10 次 LLM 呼叫（4 分析師 + 預測 + 辯論 4 發言 + 經理），辯論回合數可在 `config.yaml` 的 `debate.rounds` 調整。
+
+## 專案結構
 
 ```
 StockCouncil/
-??? main.py                     # CLI ?亙
-??? config.yaml                 # ?∠巨瘙芋??撌乓◢?批?????? stock_agents/
-??  ??? config.py               # 閮剖?頛
-??  ??? data/
-??  ??  ??? finmind.py          # FinMind API ??嚗K/????鞎∪/瘜犖/????PER/?啗?嚗???  ??  ??? indicators.py       # MA/RSI/KD/MACD/?嚗? pandas嚗???  ??  ??? pipeline.py         # ?? ??摮?DB ??蝯?銵??箸/蝐Ⅳ??鞈?????  ??? db/database.py          # SQLite ?脣? + agent_reports / decisions 瘙箇?蝝????  ??? agents/
-??  ??  ??? schema.py           # ?梁頛詨 Schema嚗???靽∪?摨??嚗???  ??  ??? base.py             # ?梁 LLM ?澆嚗tructured output + DB 閮?嚗???  ??  ??? technical.py        # ?銵??撣???  ??  ??? fundamental.py      # ?箸?Ｗ??葦嚗???EPS/隡啣潘?
-??  ??  ??? chips.py            # 蝐Ⅳ?Ｗ??葦嚗?鈭????賂?
-??  ??  ??? sentiment.py        # ?啗?????撣恬?Haiku ???穿?
-??  ??  ??? predictor.py        # ?葫 Agent嚗???隞賢??
-??  ??  ??? debate.py           # 憭征颲航?嚗ull vs Bear ?駁嚗???  ??  ??? portfolio_manager.py # ??蝯?蝬?嚗?蝯?瘙綽?
-??  ??  ??? risk.py             # 憸冽嚗瘙箸?嚗?蝔??砍?嚗雿?憸券??繩??頝嚗???  ??? graph/council.py        # ??瘚? DAG嚗??葦撟唾? ???葫 ??颲航? ??蝬? ??憸冽嚗???  ??? backtest/
-??  ??  ??? engine.py           # ??撘?嚗 ?交?斗捱蝑+1 ??漱??蝥祥+霅漱蝔????抬?
-??  ??  ??? strategies.py       # rule ???箸?嚗?鞎鳴?/ LLM ?銵蝑嚗梢?賣見嚗???  ??  ??? metrics.py          # 撟游??梢??憭批??扎??harpe?s ???梢?
-??  ??? execution/paper_trading.py  # 璅⊥鈭斗?嚗??砍董??????蝞∠?嚗QLite ????
-??  ??? notify/telegram.py      # Telegram ?冽嚗閮剖????
-??? dashboard/app.py            # Streamlit ?銵冽
-??? data/stock.db               # SQLite嚗?遣蝡?git ignore嚗?```
+├── main.py                     # CLI 入口
+├── config.yaml                 # 股票池、模型分工、風控參數
+├── stock_agents/
+│   ├── config.py               # 設定載入
+│   ├── data/
+│   │   ├── finmind.py          # FinMind API 抓取（日K/月營收/財報/法人/融資券/PER/新聞）
+│   │   ├── indicators.py       # MA/RSI/KD/MACD/量能（純 pandas）
+│   │   └── pipeline.py         # 抓取 → 存 DB → 組技術/基本/籌碼分析資料包
+│   ├── db/database.py          # SQLite 儲存 + agent_reports / decisions 決策紀錄
+│   ├── agents/
+│   │   ├── schema.py           # 共用輸出 Schema（評分/信心度/理由）
+│   │   ├── base.py             # 共用 LLM 呼叫（structured output + DB 記錄）
+│   │   ├── technical.py        # 技術面分析師
+│   │   ├── fundamental.py      # 基本面分析師（營收/EPS/估值）
+│   │   ├── chips.py            # 籌碼面分析師（法人/融資券）
+│   │   ├── sentiment.py        # 新聞情緒分析師（Haiku 省成本）
+│   │   ├── predictor.py        # 預測 Agent（綜合四份報告）
+│   │   ├── debate.py           # 多空辯論（Bull vs Bear 攻防）
+│   │   ├── portfolio_manager.py # 投資組合經理（最終裁決）
+│   │   └── risk.py             # 風控（否決權，純程式公式：部位=風險金額÷停損距離）
+│   ├── graph/council.py        # 協作流程 DAG（分析師平行 → 預測 → 辯論 → 經理 → 風控）
+│   ├── backtest/
+│   │   ├── engine.py           # 逐日重放引擎（t 日收盤決策、t+1 開盤成交、手續費+證交稅、停損停利）
+│   │   ├── strategies.py       # rule 均線基準（免費）/ LLM 技術面策略（週頻抽樣）
+│   │   └── metrics.py          # 年化報酬、最大回撤、勝率、Sharpe、vs 加權報酬指數
+│   ├── execution/paper_trading.py  # 模擬交易（虛擬帳戶/持倉/停損管理，SQLite 持久化）
+│   └── notify/telegram.py      # Telegram 推播（未設定則略過）
+├── dashboard/app.py            # Streamlit 儀表板
+└── data/stock.db               # SQLite（自動建立，git ignore）
+```
 
-## 瘥??嚗indows 撌乩????剁?
+## 每日排程（Windows 工作排程器）
 
-?文?嚗inMind 瘜犖鞈?蝝?17:00 敺??剁??芸?頝芋?砌漱??
+盤後（FinMind 法人資料約 17:00 後齊全）自動跑模擬交易：
 
 ```powershell
-# 隞亦頂蝯梁恣? PowerShell ?瑁?銝甈∪?荔?瘥漱? 17:30 閫貊嚗?schtasks /Create /TN "StockCouncil-Paper" /SC WEEKLY /D MON,TUE,WED,THU,FRI /ST 17:30 `
+# 以系統管理員 PowerShell 執行一次即可（每個交易日 17:30 觸發）
+schtasks /Create /TN "StockCouncil-Paper" /SC WEEKLY /D MON,TUE,WED,THU,FRI /ST 17:30 `
   /TR "cmd /c cd /d c:\Users\lubob\Desktop\StockCouncil && python main.py paper run --all >> data\paper.log 2>&1"
 ```
 
-蝘駁??嚗schtasks /Delete /TN "StockCouncil-Paper" /F`
+移除排程：`schtasks /Delete /TN "StockCouncil-Paper" /F`
 
-## ?葫??look-ahead bias ???
-- 瘙箇??賢??芣?唳捱蝑嚗嚗誑??鞈???嚗???璅 backward-looking嚗olling/EWM嚗?- ???嗅???40 憭拙?辣?脫??航?嚗?憭扳?鈭箇瘥?文??砍?嚗?典?嗆
-- 鞎琿脖誑???寞?鈭歹???撱箄降??+2% ?璉?嚗????隞交??仿?雿瑼Ｘ嚗??仿?閫訾誑???芸?
-- ?祥撅?FinMind ?⊿???對?韐???嚗??暸??∪?斗?交???撟仃??憭抒?箸??典?鞎餌????梢?嚗?荔?
+## 回測防 look-ahead bias 的措施
 
-## ?詨?閮剛???
+- 決策函式只收到決策日（含）以前的資料切片；所有指標為 backward-looking（rolling/EWM）
+- 月營收套用 40 天公告延遲才可見；三大法人為每日盤後公布，可用到當日
+- 買進以隔日開盤價成交（開盤偏離建議價 +2% 則放棄）；停損/停利以每日高低價檢查，同日雙觸以停損優先
+- 免費層 FinMind 無還原股價（贊助會員限定），現金股利除息日會有小幅失真；大盤基準用免費的加權報酬指數（含息）
 
-**LLM 鞎痊?函?嚗摮?蝞漱蝯衣?撘?* ???銵?璅 pandas 蝞末?今蝯?Claude 閫??嚗撓?箇 `messages.parse()` + Pydantic 撘瑕蝯???JSON嚗???-100~+100?縑敹漲?脣/??/??嫣?嚗?銝血?刻?? `agent_reports` 銵其誑靘輯蕭皞胯隞暻潸眺??
-## ??脣漲
+## 核心設計原則
 
-- [x] Phase 1嚗??恣蝺?FinMind ??SQLite ????閮?嚗?- [x] Phase 2嚗?銵??撣?Agent MVP + ?梁 Schema
-- [x] Phase 3嚗? Agent ??嚗?祇/蝐Ⅳ/?? ???葫 ??憭征颲航? ??蝬? ??憸冽?行捱甈?
-- [x] Phase 4嚗?皜砍???rule ?箸? + LLM ?賣見蝑? look-ahead bias?s 憭抒??嚗?- [x] Phase 5嚗芋?砌漱???撣單嚗? Telegram ?冽 + Streamlit ?銵冽 + 瘥??
-- [ ] Phase 6嚗hioaji ?祕銝嚗??犖撌亦Ⅱ隤?
+**LLM 負責推理，數字計算交給程式。** 所有技術指標由 pandas 算好再餵給 Claude 解讀；輸出用 `messages.parse()` + Pydantic 強制結構化 JSON（評分 -100~+100、信心度、進場/停損/停利價位），並全部記錄到 `agent_reports` 表以便追溯「為什麼買」。
 
-## ?痊?脫?
+## 開發進度
 
-?祉頂蝯梁?犖?弦?券?LLM 銝?葫璈嚗?靽??脣?祕??鞈??扯鞎?
+- [x] Phase 1：資料管線（FinMind → SQLite → 指標計算）
+- [x] Phase 2：技術面分析師 Agent MVP + 共用 Schema
+- [x] Phase 3：多 Agent 協作（基本面/籌碼/情緒 → 預測 → 多空辯論 → 經理 → 風控否決權）
+- [x] Phase 4：回測引擎（rule 基準 + LLM 抽樣策略、防 look-ahead bias、vs 大盤指標）
+- [x] Phase 5：模擬交易（虛擬帳戶）+ Telegram 推播 + Streamlit 儀表板 + 每日排程
+- [ ] Phase 6：Shioaji 真實下單（保留人工確認）
+
+## 免責聲明
+
+本系統為個人研究用途，LLM 不是預測機器，不保證獲利。實際投資盈虧自負。
