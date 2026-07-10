@@ -1,0 +1,245 @@
+"""多 Agent 台股投資決策系統 — CLI 入口
+
+用法:
+  python main.py fetch 2330          抓取一檔股票的完整資料到 SQLite
+  python main.py fetch --all         抓取 config.yaml watchlist 全部股票
+  python main.py package 2330        顯示分析資料包（Phase 1 驗收）
+  python main.py analyze 2330        技術面分析師 Agent 分析（需 ANTHROPIC_API_KEY）
+  python main.py analyze --all       分析 watchlist 全部股票（Phase 2 驗收）
+  python main.py council 2330        完整多 Agent 決策流程（Phase 3 驗收）
+  python main.py backtest 2330 --strategy rule        均線基準策略回測（免 API 費）
+  python main.py backtest 2330 --strategy llm --months 6   LLM 技術面策略回測（每週決策一次）
+  python main.py paper run [2330|--all]  模擬交易：更新資料→council→虛擬下單→推播
+  python main.py paper status            模擬帳戶現況與損益
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+# Windows 主控台中文輸出
+if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
+    sys.stdout.reconfigure(encoding="utf-8")
+
+from stock_agents.config import CONFIG
+from stock_agents.data import pipeline
+
+
+def cmd_fetch(stock_ids: list[str]) -> None:
+    for sid in stock_ids:
+        print(f"[fetch] {sid} 抓取中...")
+        counts = pipeline.sync_stock(sid)
+        for table, n in counts.items():
+            print(f"  {table}: {n} 筆")
+    print("完成。")
+
+
+def cmd_package(stock_id: str) -> None:
+    pkg = pipeline.build_analysis_package(stock_id)
+    print(json.dumps(pkg["snapshot"], ensure_ascii=False, indent=2))
+    print(f"\n近 30 日指標: {len(pkg['recent_indicators'])} 筆")
+    print(f"三大法人近 10 日買賣超: {json.dumps(pkg['chips_10d_net'], ensure_ascii=False)}")
+    print(f"近 6 月營收: {json.dumps(pkg['revenue_6m'], ensure_ascii=False)}")
+
+
+def cmd_analyze(stock_ids: list[str]) -> None:
+    _require_credentials()
+    from stock_agents.agents import technical  # 延遲 import，fetch 不需要 API key
+
+    for sid in stock_ids:
+        print(f"\n{'=' * 50}")
+        print(f"[技術面分析師] {sid}")
+        print("=" * 50)
+        pkg = pipeline.build_analysis_package(sid)
+        report = technical.analyze(pkg)
+        trend_zh = {"bullish": "看多", "bearish": "看空", "sideways": "盤整"}[report.trend]
+        print(f"趨勢: {trend_zh}  評分: {report.score:+d}  信心度: {report.confidence:.2f}")
+        print(f"結論: {report.summary}")
+        print(f"進場: {report.entry_price}  停損: {report.stop_loss}  停利: {report.take_profit}  框架: {report.timeframe}")
+        print("理由:")
+        for r in report.reasons:
+            print(f"  - {r}")
+
+
+def _require_credentials() -> None:
+    import os
+
+    if not (os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN")):
+        print("找不到 Anthropic 憑證。請複製 .env.example 為 .env 並填入 ANTHROPIC_API_KEY。")
+        sys.exit(1)
+
+
+def cmd_council(stock_ids: list[str]) -> None:
+    _require_credentials()
+    from stock_agents.graph import council
+
+    for sid in stock_ids:
+        print(f"\n{'#' * 56}")
+        print(f"# 多 Agent 決策流程：{sid}")
+        print("#" * 56)
+        chain = council.run_council(sid)
+
+        d = chain["decision"]
+        r = chain["risk"]
+        print(f"\n{'=' * 56}")
+        print(f"最終決策：{d['action'].upper()}  (conviction {d['conviction']:.2f})")
+        if d["entry_price"]:
+            print(f"進場 {d['entry_price']}  停損 {d['stop_loss']}  停利 {d['take_profit']}")
+        print(f"經理理由：{d['reasoning']}")
+        print(f"\n風控裁定：{r['verdict'].upper()}")
+        if r["shares"]:
+            print(f"核准部位：{r['shares']:,} 股（{r['lots']} 張），市值約 {r['position_value']:,.0f}，承擔風險 {r['risk_amount']:,.0f}")
+        for reason in r["reasons"]:
+            print(f"  - {reason}")
+        print("=" * 56)
+
+
+def cmd_backtest(stock_id: str, strategy_name: str, months: int, freq: int | None) -> None:
+    import datetime as dt
+
+    import pandas as pd
+
+    from stock_agents.backtest import engine, metrics, strategies
+    from stock_agents.data import finmind, indicators
+    from stock_agents.db import database
+
+    # 還原股價需 FinMind 贊助會員；免費層用原始價（現金股利除息日會有小幅失真）
+    price = database.load_dataframe("daily_price", stock_id)
+    if price.empty:
+        print(f"{stock_id} 沒有日K資料，請先執行 fetch {stock_id}")
+        sys.exit(1)
+
+    ind = indicators.compute_indicators(price)
+    if months:
+        cutoff = pd.Timestamp(dt.date.today() - dt.timedelta(days=int(months * 30.5) + 90))
+        ind = ind[ind["date"] >= cutoff].reset_index(drop=True)  # 多留 90 天當指標暖身
+
+    if strategy_name == "rule":
+        strat = strategies.RuleStrategy()
+        freq = freq or 1   # 均線交叉要逐日偵測，且決策免費
+    else:
+        freq = freq or 5   # LLM 抽樣：週頻控制成本
+        _require_credentials()
+        chips_df = database.load_dataframe("institutional_investors", stock_id)
+        revenue_df = database.load_dataframe("month_revenue", stock_id)
+        strat = strategies.LLMTechnicalStrategy(stock_id, chips_df, revenue_df)
+        n_points = max(0, (len(ind) - 60)) // freq + 1
+        print(f"[backtest] LLM 策略：預估 {n_points} 次分析師呼叫（每 {freq} 個交易日一次）")
+
+    print(f"[backtest] {stock_id} 重放中（{strat.name}）...")
+    result = engine.run_backtest(
+        stock_id, ind, strat.decide, strat.name, freq=freq, progress=print
+    )
+
+    print("[backtest] 抓取加權報酬指數（TAIEX 含息）作為大盤基準...")
+    try:
+        benchmark = finmind.fetch_benchmark(result.start, result.end)
+    except Exception as e:
+        print(f"  基準抓取失敗，略過比較：{e}")
+        benchmark = None
+
+    result.metrics = metrics.compute_metrics(result, benchmark)
+    print()
+    print(metrics.format_report(result))
+
+
+def cmd_paper_run(stock_ids: list[str]) -> None:
+    _require_credentials()
+    from stock_agents.execution import paper_trading
+    from stock_agents.notify import telegram
+
+    report = paper_trading.run_daily(stock_ids)
+    print("\n" + "=" * 56)
+    print(report.to_message())
+    print("=" * 56)
+    if telegram.send(report.to_message()):
+        print("（已推播 Telegram）")
+    else:
+        print("（Telegram 未設定或推播失敗，僅顯示於終端）")
+
+
+def cmd_paper_status() -> None:
+    from stock_agents.execution import paper_trading
+
+    s = paper_trading.status()
+    print(f"初始資金: {s['initial_capital']:,.0f}")
+    print(f"目前權益: {s['equity']:,.0f}（現金 {s['cash']:,.0f}）")
+    print(f"累計報酬: {s['return_pct']:+.2f}%")
+    if s["positions"]:
+        print("持倉:")
+        for p in s["positions"]:
+            print(f"  {p}")
+    else:
+        print("持倉: 無")
+    trades = s["trades"]
+    if not trades.empty:
+        print(f"\n最近交易（共 {len(trades)} 筆）:")
+        for _, t in trades.head(10).iterrows():
+            pnl = f"損益 {t['pnl']:+,.0f}" if t["pnl"] == t["pnl"] and t["pnl"] is not None else ""
+            print(f"  {t['executed_at'][:10]} {t['action']} {t['stock_id']} "
+                  f"{t['shares']:,}股 @{t['price']:.1f} {pnl}（{t['reason']}）")
+
+
+def resolve_targets(args) -> list[str]:
+    if args.all:
+        return [str(s) for s in CONFIG["watchlist"]]
+    if not args.stock_id:
+        print("請指定股票代號或 --all")
+        sys.exit(1)
+    return [args.stock_id]
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="多 Agent 台股投資決策系統")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_fetch = sub.add_parser("fetch", help="抓取股票資料")
+    p_fetch.add_argument("stock_id", nargs="?", help="股票代號，如 2330")
+    p_fetch.add_argument("--all", action="store_true", help="抓 watchlist 全部")
+
+    p_pkg = sub.add_parser("package", help="顯示分析資料包")
+    p_pkg.add_argument("stock_id", help="股票代號")
+
+    p_ana = sub.add_parser("analyze", help="技術面分析")
+    p_ana.add_argument("stock_id", nargs="?", help="股票代號")
+    p_ana.add_argument("--all", action="store_true", help="分析 watchlist 全部")
+
+    p_cou = sub.add_parser("council", help="完整多 Agent 決策流程")
+    p_cou.add_argument("stock_id", nargs="?", help="股票代號")
+    p_cou.add_argument("--all", action="store_true", help="跑 watchlist 全部")
+
+    p_bt = sub.add_parser("backtest", help="歷史回測")
+    p_bt.add_argument("stock_id", help="股票代號")
+    p_bt.add_argument("--strategy", choices=["rule", "llm"], default="rule", help="rule=均線基準（免費）；llm=技術面分析師")
+    p_bt.add_argument("--months", type=int, default=24, help="回測期間（月），預設 24")
+    p_bt.add_argument("--freq", type=int, default=None, help="每幾個交易日決策一次（rule 預設 1、llm 預設 5）")
+
+    p_paper = sub.add_parser("paper", help="模擬交易")
+    paper_sub = p_paper.add_subparsers(dest="paper_command", required=True)
+    p_pr = paper_sub.add_parser("run", help="跑一次模擬交易循環")
+    p_pr.add_argument("stock_id", nargs="?", help="股票代號（省略等同 --all）")
+    p_pr.add_argument("--all", action="store_true", help="跑 watchlist 全部")
+    paper_sub.add_parser("status", help="模擬帳戶現況")
+
+    args = parser.parse_args()
+    if args.command == "fetch":
+        cmd_fetch(resolve_targets(args))
+    elif args.command == "package":
+        cmd_package(args.stock_id)
+    elif args.command == "analyze":
+        cmd_analyze(resolve_targets(args))
+    elif args.command == "council":
+        cmd_council(resolve_targets(args))
+    elif args.command == "backtest":
+        cmd_backtest(args.stock_id, args.strategy, args.months, args.freq)
+    elif args.command == "paper":
+        if args.paper_command == "run":
+            targets = [args.stock_id] if args.stock_id else [str(s) for s in CONFIG["watchlist"]]
+            cmd_paper_run(targets)
+        else:
+            cmd_paper_status()
+
+
+if __name__ == "__main__":
+    main()

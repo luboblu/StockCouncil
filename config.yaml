@@ -1,0 +1,30 @@
+# 多 Agent 台股投資決策系統 — 設定檔
+
+# 股票池（Phase 2 驗收：對 5 檔股票產出穩定分析）
+watchlist:
+  - "2330"   # 台積電
+  - "2317"   # 鴻海
+  - "2454"   # 聯發科
+  - "2308"   # 台達電
+  - "2881"   # 富邦金
+
+# 資料抓取
+data:
+  history_years: 2          # 抓幾年歷史日K
+  db_path: "data/stock.db"  # SQLite 位置
+
+# LLM 模型分工（計畫書：Sonnet 做分析、Haiku 做新聞情緒）
+models:
+  analyst: "claude-sonnet-5"      # 技術/基本/籌碼分析師
+  sentiment: "claude-haiku-4-5"   # 新聞情緒（Phase 3）
+  manager: "claude-sonnet-5"      # 投資組合經理（Phase 3）
+
+# 多空辯論
+debate:
+  rounds: 2      # 每方發言次數（2 = 多空各兩輪，共 4 次 LLM 呼叫）
+
+# 風控參數（部位公式化，不靠 LLM）
+risk:
+  total_capital: 1000000     # 總資金（TWD）
+  risk_per_trade: 0.02       # 單筆風險 = 總資金 2%
+  max_position_pct: 0.20     # 單一持股上限 20%
