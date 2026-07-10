@@ -1,7 +1,7 @@
-"""StockCouncil Streamlit 儀表板（簡約版）
+"""StockCouncil Streamlit 儀表板（明亮簡約版）
 
 啟動：streamlit run dashboard/app.py
-側欄選股與分析深度，主畫面：報價 / K線 / AI 評分 / 操作建議 / 方向預測 / 推理過程
+單頁應用：側欄選股與分析深度，主畫面顯示報價 / K線 / AI 評分 / 操作建議 / 方向預測
 """
 from __future__ import annotations
 
@@ -23,28 +23,31 @@ st.set_page_config(page_title="StockCouncil", page_icon="📊", layout="wide")
 st.markdown("""
 <style>
 #MainMenu, footer, header { visibility: hidden; }
-.block-container { max-width: 1000px; padding-top: 2rem; }
+.block-container { max-width: 980px; padding-top: 2rem; }
 
 .big-price { font-size: 2.8rem; font-weight: 700; line-height: 1.1; letter-spacing: -0.02em; }
-.price-up   { color: #ff5252; }
-.price-down { color: #26c281; }
-.price-flat { color: #9aa0a6; }
+.price-up   { color: #e0364d; }
+.price-down { color: #0e9f6e; }
+.price-flat { color: #6b7280; }
 
-.card { background: transparent; border: 1px solid #2a2f3a; border-radius: 12px;
-        padding: 14px 12px; text-align: center; }
-.card .label { color: #8b929c; font-size: 0.82rem; margin-bottom: 2px; }
-.card .value { font-size: 1.6rem; font-weight: 700; }
+.card { background: #ffffff; border: 1px solid #e5e7eb; border-radius: 12px;
+        padding: 14px 12px; text-align: center;
+        box-shadow: 0 1px 2px rgba(16,24,40,.04); }
+.card .label { color: #6b7280; font-size: 0.82rem; margin-bottom: 2px; }
+.card .value { font-size: 1.6rem; font-weight: 700; color: #1f2328; }
 
-.composite { border: 1px solid #f5a623; border-radius: 12px; padding: 14px 12px; text-align: center; }
-.composite .value { font-size: 2.4rem; font-weight: 800; color: #f5a623; line-height: 1; }
-.composite .label { color: #8b929c; font-size: 0.82rem; margin-top: 4px; }
+.composite { background: #fffbeb; border: 1px solid #f5a623; border-radius: 12px;
+             padding: 14px 12px; text-align: center; }
+.composite .value { font-size: 2.4rem; font-weight: 800; color: #d97706; line-height: 1; }
+.composite .label { color: #92700c; font-size: 0.82rem; margin-top: 4px; }
 
 .summary { border-left: 3px solid #f5a623; padding: 4px 0 4px 14px;
-           color: #cfd3d9; line-height: 1.8; margin: 12px 0; }
+           color: #374151; line-height: 1.8; margin: 12px 0; }
 
 .advice .num { font-size: 1.9rem; font-weight: 700; }
 
-.direction { border: 1px solid #2a2f3a; border-radius: 12px; padding: 16px 18px; }
+.direction { background: #ffffff; border: 1px solid #e5e7eb; border-radius: 12px;
+             padding: 16px 18px; box-shadow: 0 1px 2px rgba(16,24,40,.04); }
 
 h2, h3 { letter-spacing: 0.01em; }
 </style>
@@ -180,14 +183,14 @@ def render_candles(price: pd.DataFrame, days: int = 60) -> None:
     fig = go.Figure()
     fig.add_trace(go.Candlestick(
         x=df["date"], open=df["open"], high=df["max"], low=df["min"], close=df["close"],
-        increasing_line_color="#ff5252", increasing_fillcolor="#ff5252",
-        decreasing_line_color="#26c281", decreasing_fillcolor="#26c281", name="日K",
+        increasing_line_color="#e0364d", increasing_fillcolor="#e0364d",
+        decreasing_line_color="#0e9f6e", decreasing_fillcolor="#0e9f6e", name="日K",
     ))
-    fig.add_trace(go.Scatter(x=df["date"], y=df["ma5"], line=dict(color="#f5a623", width=1), name="MA5"))
-    fig.add_trace(go.Scatter(x=df["date"], y=df["ma20"], line=dict(color="#4a90d9", width=1), name="MA20"))
+    fig.add_trace(go.Scatter(x=df["date"], y=df["ma5"], line=dict(color="#f59e0b", width=1.2), name="MA5"))
+    fig.add_trace(go.Scatter(x=df["date"], y=df["ma20"], line=dict(color="#3b82f6", width=1.2), name="MA20"))
     fig.update_layout(
         height=340, margin=dict(l=0, r=0, t=0, b=0),
-        xaxis_rangeslider_visible=False, template="plotly_dark",
+        xaxis_rangeslider_visible=False, template="plotly_white",
         paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
         legend=dict(orientation="h", y=1.08),
         xaxis=dict(type="category", nticks=8),
@@ -196,7 +199,7 @@ def render_candles(price: pd.DataFrame, days: int = 60) -> None:
 
 
 def render_reasoning(chain: dict) -> None:
-    """完整決策的推理過程（分析師 → 預測 → 辯論 → 經理 → 風控）"""
+    """完整決策的推理過程（分析師 → 辯論 → 經理 → 風控）"""
     st.markdown("###### 四位分析師")
     cols = st.columns(4)
     for col, (name, rep) in zip(cols, chain["reports"].items()):
@@ -227,7 +230,7 @@ def render_reasoning(chain: dict) -> None:
 
 
 def render_analysis(r: dict) -> None:
-    st.markdown(f"## AI 投資評分 <span style='color:#8b929c;font-size:0.9rem'>{r['kind']}</span>",
+    st.markdown(f"## AI 投資評分 <span style='color:#6b7280;font-size:0.9rem'>{r['kind']}</span>",
                 unsafe_allow_html=True)
 
     n = len(r["scores"])
@@ -244,7 +247,7 @@ def render_analysis(r: dict) -> None:
         with col:
             st.markdown(
                 f"<div class='card'><div class='label'>{label}</div><div class='value'>{v}<span "
-                f"style='font-size:0.9rem;color:#8b929c'>/10</span></div>"
+                f"style='font-size:0.9rem;color:#6b7280'>/10</span></div>"
                 f"<div class='label'>信心 {conf:.0%}</div></div>",
                 unsafe_allow_html=True)
 
@@ -272,7 +275,7 @@ def render_analysis(r: dict) -> None:
     move = f"　預期 {r['expected_move']:+.1f}%" if r["expected_move"] is not None else ""
     st.markdown(
         f"<div class='direction'><span class='{cls}' style='font-size:1.5rem;font-weight:700'>{zh}</span>"
-        f"<span style='color:#8b929c'>　信心 {r['dir_conf']}/10{move}</span></div>",
+        f"<span style='color:#6b7280'>　信心 {r['dir_conf']}/10{move}</span></div>",
         unsafe_allow_html=True)
     st.progress(min(max(r["dir_conf"] / 10, 0.0), 1.0))
     st.caption(r["rationale"])
@@ -283,6 +286,24 @@ def render_analysis(r: dict) -> None:
             render_reasoning(r["chain"])
 
 
+def render_history(code: str) -> None:
+    """此股票的歷史決策（摺疊區）"""
+    decisions = load_table(
+        "SELECT * FROM decisions WHERE stock_id=? ORDER BY created_at DESC LIMIT 20", (code,),
+    )
+    if decisions.empty:
+        return
+    with st.expander(f"歷史決策（{len(decisions)} 筆）"):
+        st.dataframe(decisions[["created_at", "action", "verdict"]], width="stretch")
+        options = [
+            f"{row['created_at'][:16]}　{row['action']}/{row['verdict']}"
+            for _, row in decisions.iterrows()
+        ]
+        pick = st.selectbox("查看推理過程", options, key=f"hist_{code}")
+        chain = json.loads(decisions.iloc[options.index(pick)]["chain_json"])
+        render_reasoning(chain)
+
+
 # ---------- 側欄 ----------
 
 from stock_agents.config import CONFIG  # noqa: E402
@@ -291,106 +312,65 @@ WATCHLIST = [str(s) for s in CONFIG["watchlist"]]
 
 with st.sidebar:
     st.markdown("## 📊 StockCouncil")
-    page = st.radio("頁面", ["個股分析", "模擬帳戶"], label_visibility="collapsed")
+    st.caption("多 Agent 台股分析")
     st.divider()
 
-    if page == "個股分析":
-        def _apply_pill():
-            if st.session_state.get("pill"):
-                st.session_state.code_input = st.session_state.pill
-                st.session_state.pill = None
+    def _apply_pill():
+        if st.session_state.get("pill"):
+            st.session_state.code_input = st.session_state.pill
+            st.session_state.pill = None
 
-        code = st.text_input("台股代號", key="code_input",
-                             value=st.session_state.get("code_input", "2330"),
-                             placeholder="2330 / 0050 / 00939").strip()
-        st.pills("常用", WATCHLIST, key="pill", on_change=_apply_pill)
-        depth = st.radio("分析深度", ["快速（約 30 秒）", "完整（約 3-4 分鐘）"],
-                         help="快速＝技術面分析師 1 次呼叫；完整＝四分析師＋多空辯論＋經理＋風控")
-        go_btn = st.button("開始分析", type="primary", use_container_width=True)
-        st.caption("資料過期時會自動更新")
+    code = st.text_input("台股代號", key="code_input",
+                         value=st.session_state.get("code_input", "2330"),
+                         placeholder="2330 / 0050 / 00939").strip()
+    st.pills("常用", WATCHLIST, key="pill", on_change=_apply_pill)
+    depth = st.radio("分析深度", ["快速（約 30 秒）", "完整（約 3-4 分鐘）"],
+                     help="快速＝技術面分析師 1 次呼叫；完整＝四分析師＋多空辯論＋經理＋風控")
+    go_btn = st.button("開始分析", type="primary", use_container_width=True)
+    st.caption("資料過期時會自動更新")
 
 
-# ---------- 個股分析 ----------
+# ---------- 主畫面 ----------
 
-if page == "個股分析":
-    if not code:
-        st.info("在左側輸入台股代號開始")
-        st.stop()
+if not code:
+    st.info("在左側輸入台股代號開始")
+    st.stop()
 
-    price = ensure_data(code) if go_btn else load_price(code)
-    if price.empty and not go_btn:
-        price = ensure_data(code)
-    if price.empty:
-        st.error("查無此代號的資料，請確認是台股上市櫃代碼")
-        st.stop()
+price = ensure_data(code) if go_btn else load_price(code)
+if price.empty and not go_btn:
+    price = ensure_data(code)
+if price.empty:
+    st.error("查無此代號的資料，請確認是台股上市櫃代碼")
+    st.stop()
 
-    render_price_header(code, price)
-    render_candles(price)
+render_price_header(code, price)
+render_candles(price)
 
-    result_key = f"result_{code}"
+result_key = f"result_{code}"
 
-    if go_btn:
-        if depth.startswith("快速"):
-            from stock_agents.agents import technical
-            from stock_agents.data import pipeline
-            with st.spinner("技術面分析師分析中..."):
-                rep = technical.analyze(pipeline.build_analysis_package(code))
-            st.session_state[result_key] = normalize_technical(rep.model_dump())
-        else:
-            from stock_agents.graph import council
-            with st.status("多 Agent 決策流程執行中...", expanded=True) as s:
-                chain = council.run_council(code, progress=st.write)
-                s.update(label="決策完成", state="complete", expanded=False)
-            st.session_state[result_key] = normalize_chain(chain)
-
-    shown = st.session_state.get(result_key)
-    if shown is None:
-        cached = latest_chain_today(code)
-        if cached:
-            shown = normalize_chain(cached)
-            st.caption("顯示今日已產生的決策（左側可重新分析）")
-    if shown:
-        render_analysis(shown)
+if go_btn:
+    if depth.startswith("快速"):
+        from stock_agents.agents import technical
+        from stock_agents.data import pipeline
+        with st.spinner("技術面分析師分析中..."):
+            rep = technical.analyze(pipeline.build_analysis_package(code))
+        st.session_state[result_key] = normalize_technical(rep.model_dump())
     else:
-        st.info("左側選擇分析深度後，點「開始分析」")
+        from stock_agents.graph import council
+        with st.status("多 Agent 決策流程執行中...", expanded=True) as s:
+            chain = council.run_council(code, progress=st.write)
+            s.update(label="決策完成", state="complete", expanded=False)
+        st.session_state[result_key] = normalize_chain(chain)
 
-# ---------- 模擬帳戶 ----------
-
+shown = st.session_state.get(result_key)
+if shown is None:
+    cached = latest_chain_today(code)
+    if cached:
+        shown = normalize_chain(cached)
+        st.caption("顯示今日已產生的決策（左側可重新分析）")
+if shown:
+    render_analysis(shown)
 else:
-    from stock_agents.execution import paper_trading
+    st.info("左側選擇分析深度後，點「開始分析」")
 
-    s = paper_trading.status()
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("初始資金", f"{s['initial_capital']:,.0f}")
-    c2.metric("目前權益", f"{s['equity']:,.0f}", f"{s['return_pct']:+.2f}%")
-    c3.metric("現金", f"{s['cash']:,.0f}")
-    c4.metric("持倉檔數", len(s["positions"]))
-
-    curve = s["equity_curve"]
-    if not curve.empty:
-        st.markdown("#### 權益曲線")
-        st.line_chart(curve.set_index("date")["equity"])
-
-    if s["positions"]:
-        st.markdown("#### 持倉")
-        for p in s["positions"]:
-            st.text(p)
-
-    trades = s["trades"]
-    if not trades.empty:
-        st.markdown("#### 交易紀錄")
-        st.dataframe(trades, width="stretch")
-
-    st.markdown("#### 歷史決策")
-    decisions = load_table("SELECT * FROM decisions ORDER BY created_at DESC LIMIT 50")
-    if decisions.empty:
-        st.caption("尚無決策紀錄")
-    else:
-        st.dataframe(decisions[["created_at", "stock_id", "action", "verdict"]], width="stretch")
-        options = [
-            f"#{row['id']}　{row['created_at'][:16]}　{row['stock_id']} → {row['action']}/{row['verdict']}"
-            for _, row in decisions.iterrows()
-        ]
-        pick = st.selectbox("查看推理過程", options)
-        chain = json.loads(decisions.iloc[options.index(pick)]["chain_json"])
-        render_reasoning(chain)
+render_history(code)
