@@ -4,7 +4,7 @@
   python main.py fetch 2330          抓取一檔股票的完整資料到 SQLite
   python main.py fetch --all         抓取 config.yaml watchlist 全部股票
   python main.py package 2330        顯示分析資料包（Phase 1 驗收）
-  python main.py analyze 2330        技術面分析師 Agent 分析（需 ANTHROPIC_API_KEY）
+  python main.py analyze 2330        技術面分析師 Agent 分析（需 Claude Code 登入或 API key）
   python main.py analyze --all       分析 watchlist 全部股票（Phase 2 驗收）
   python main.py council 2330        完整多 Agent 決策流程（Phase 3 驗收）
   python main.py backtest 2330 --strategy rule        均線基準策略回測（免 API 費）
@@ -63,10 +63,21 @@ def cmd_analyze(stock_ids: list[str]) -> None:
 
 
 def _require_credentials() -> None:
+    """確認 LLM 後端可用：claude_cli 需要找得到 claude 執行檔；api 需要金鑰"""
     import os
+    import shutil
 
+    from stock_agents.llm import llm_config
+
+    cfg = llm_config()
+    if cfg["backend"] == "claude_cli":
+        if not shutil.which(cfg["cli_path"]):
+            print(f"找不到 Claude Code CLI（{cfg['cli_path']}）。請先安裝 Claude Code 並執行一次 `claude` 登入，"
+                  "或把 config.yaml 的 llm.backend 改成 api。")
+            sys.exit(1)
+        return
     if not (os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN")):
-        print("找不到 Anthropic 憑證。請複製 .env.example 為 .env 並填入 ANTHROPIC_API_KEY。")
+        print("llm.backend 為 api，但找不到 Anthropic 憑證。請複製 .env.example 為 .env 並填入 ANTHROPIC_API_KEY。")
         sys.exit(1)
 
 
