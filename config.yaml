@@ -53,3 +53,7 @@ signals:
   chips_days: 5             # 法人買賣超看近 5 個交易日
   max_stale_days: 3         # 最後一筆資料落後超過 3 個交易日就不列買點（可能停牌）
   min_avg_volume_lots: 500  # 近 20 日平均成交低於 500 張不列買點（太冷門）
+  market_filter:            # 大盤濾網：加權指數在 N 日線下時，偏多降為中性、不列買點
+    enabled: true
+    ma_days: 60
+    max_stale_days: 3

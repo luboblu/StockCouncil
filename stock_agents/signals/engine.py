@@ -175,11 +175,13 @@ def compute_signal(
     chips_df: Optional[pd.DataFrame] = None,
     cfg: Optional[dict] = None,
     today: Optional[str | pd.Timestamp] = None,
+    market_df: Optional[pd.DataFrame] = None,
 ) -> Signal:
     """依最後一天（含）以前的資料產出訊號
 
     ind_df：compute_indicators 的輸出（需含 ma20、ma60、macd_hist、atr14、vol_ma20）。
     today：產報當天（用來判斷資料是否過期）；None 表示不檢查（回測用）。
+    market_df：加權指數（date、close）；給了且 signals.market_filter.enabled 為真時套用大盤濾網。
     """
     c = signal_config() if cfg is None else {**DEFAULTS, **cfg}
     df = ind_df.reset_index(drop=True)
@@ -281,6 +283,15 @@ def compute_signal(
 
     if not reasons:
         sig.buy_zone = (lo, hi)
+
+    if market_df is not None:
+        from stock_agents.signals.market import apply_market_filter, market_config, market_regime
+
+        mcfg = market_config()
+        if cfg is not None and "market_filter" in cfg:
+            mcfg = {**mcfg, **cfg["market_filter"]}
+        if mcfg["enabled"]:
+            apply_market_filter(sig, market_regime(market_df, as_of, mcfg))
     return sig
 
 

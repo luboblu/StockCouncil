@@ -18,6 +18,20 @@ def sync_stock(stock_id: str) -> dict[str, int]:
     return counts
 
 
+def sync_market() -> int:
+    """抓加權報酬指數存入 market_index（stock_id = TAIEX），供大盤濾網與 0050 比較使用"""
+    from datetime import date, timedelta
+
+    years = CONFIG["data"]["history_years"]
+    start = (date.today() - timedelta(days=365 * years + 120)).isoformat()
+    df = finmind.fetch_benchmark(start)
+    if df.empty:
+        return 0
+    df = df[["date", "close"]].copy()
+    df["stock_id"] = "TAIEX"
+    return database.save_dataframe(df, "market_index", "TAIEX")
+
+
 def build_analysis_package(stock_id: str) -> dict:
     """組出給 Agent 的分析資料包（Phase 1 驗收：一個指令拉出完整資料包）"""
     price = database.load_dataframe("daily_price", stock_id)
