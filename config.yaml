@@ -35,9 +35,11 @@ signals:
   bearish_score: -3         # 總分 ≤ 此值為偏空
   buy_band_atr: 0.5         # 參考買進區間：支撐 ± 0.5 個 ATR
   stop_buffer_atr: 1.0      # 停損：買進區間下緣再往下 1 個 ATR
-  target_atr: 2.0           # 參考賣出區間：至少高於買進區間上緣 2 個 ATR
+  target_atr: 4.0           # 參考賣出區間：至少高於買進區間上緣 4 個 ATR（停損約在上緣下方 2 個 ATR，扣成本與價位取整後報酬風險比約 1.7~2）
   sell_band_atr: 0.5        # 賣出區間寬度
-  min_reward_risk: 1.5      # 報酬風險比不足就不給買進區間
+  min_reward_risk: 1.5      # 以買進上緣、扣成本後的報酬風險比，不足就不列買點
   slope_days: 5             # 20 日線方向：與 5 天前比較
   long_slope_days: 20       # 60 日線方向：與 20 天前比較
   chips_days: 5             # 法人買賣超看近 5 個交易日
+  max_stale_days: 3         # 最後一筆資料落後超過 3 個交易日就不列買點（可能停牌）
+  min_avg_volume_lots: 500  # 近 20 日平均成交低於 500 張不列買點（太冷門）

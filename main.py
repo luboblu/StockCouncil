@@ -186,14 +186,14 @@ def cmd_paper_status() -> None:
 def cmd_signal(stock_ids: list[str]) -> None:
     from stock_agents.data.indicators import compute_indicators
     from stock_agents.db import database
+    import pandas as pd
+
     from stock_agents.signals import compute_signal, format_signal_text
 
     def load(table: str, sid: str):
         try:
             return database.load_dataframe(table, sid)
         except Exception:  # 還沒抓過資料時資料表不存在
-            import pandas as pd
-
             return pd.DataFrame()
 
     for sid in stock_ids:
@@ -202,7 +202,8 @@ def cmd_signal(stock_ids: list[str]) -> None:
             print(f"{sid}：資料庫沒有資料，請先執行 python main.py fetch {sid}\n")
             continue
         chips = load("institutional_investors", sid)
-        sig = compute_signal(sid, compute_indicators(price), chips_df=chips)
+        today = pd.Timestamp.now(tz="Asia/Taipei").tz_localize(None).normalize()
+        sig = compute_signal(sid, compute_indicators(price), chips_df=chips, today=today)
         print(format_signal_text(sig))
         print()
     print("⚠️ 僅供參考，不是投資建議；系統不會幫你下單。")

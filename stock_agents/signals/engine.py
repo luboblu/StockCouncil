@@ -22,8 +22,16 @@
   買進區間   = 支撐 ± buy_band_atr × ATR，且上緣不高於收盤（拉回才買、不追高）
   停損       = 買進區間下緣 − stop_buffer_atr × ATR
   賣出區間   = max(近 20 日最高價, 買進區間上緣 + target_atr × ATR) 起算，寬 sell_band_atr × ATR
-  若（賣出區間下緣 − 買進中價）÷（買進中價 − 停損）< min_reward_risk，不給買進區間
 停損與賣出區間對所有狀態都會算，給已經持有的人參考。
+
+「方向」和「有沒有可執行的買點」分開：偏多不等於有買點。以下任一條成立就不列買點，
+並把原因寫進 no_buy_reasons：
+  - 狀態不是偏多、長期趨勢轉空
+  - 資料過期（最後一筆比 today 晚超過 max_stale_days 個交易日，可能停牌或沒更新）
+  - 太冷門（近 20 日平均成交量低於 min_avg_volume_lots 張）
+  - 價位關係不成立：必須 停損 < 買進下緣 ≤ 買進上緣 < 賣出下緣
+  - 以買進上緣成交、扣掉手續費與證交稅後，報酬風險比低於 min_reward_risk
+訊號只對下一個交易日有效（valid_until）；開盤跳空高於買進區間不追，低於停損不買。
 """
 from __future__ import annotations
 
@@ -35,17 +43,22 @@ import pandas as pd
 
 from stock_agents.config import CONFIG
 
+FEE_RATE = 0.001425   # 手續費（買賣各一次）
+TAX_RATE = 0.003      # 證交稅（賣出）
+
 DEFAULTS = {
     "bullish_score": 3,
     "bearish_score": -3,
     "buy_band_atr": 0.5,
     "stop_buffer_atr": 1.0,
-    "target_atr": 2.0,
+    "target_atr": 4.0,
     "sell_band_atr": 0.5,
     "min_reward_risk": 1.5,
     "slope_days": 5,
     "long_slope_days": 20,
     "chips_days": 5,
+    "max_stale_days": 3,
+    "min_avg_volume_lots": 500,
 }
 
 STANCE_LABELS = {
@@ -77,11 +90,18 @@ class Signal:
     buy_zone: Optional[tuple[float, float]] = None
     sell_zone: Optional[tuple[float, float]] = None
     stop_loss: Optional[float] = None
+    reward_risk: Optional[float] = None          # 以買進上緣、扣成本後計算
+    valid_until: Optional[str] = None            # 訊號只對這個交易日有效
+    no_buy_reasons: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
     @property
     def stance_label(self) -> str:
         return STANCE_LABELS[self.stance]
+
+    @property
+    def has_buy_point(self) -> bool:
+        return self.buy_zone is not None
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -154,10 +174,12 @@ def compute_signal(
     ind_df: pd.DataFrame,
     chips_df: Optional[pd.DataFrame] = None,
     cfg: Optional[dict] = None,
+    today: Optional[str | pd.Timestamp] = None,
 ) -> Signal:
     """依最後一天（含）以前的資料產出訊號
 
-    ind_df：compute_indicators 的輸出（需含 ma20、ma60、macd_hist、atr14）。
+    ind_df：compute_indicators 的輸出（需含 ma20、ma60、macd_hist、atr14、vol_ma20）。
+    today：產報當天（用來判斷資料是否過期）；None 表示不檢查（回測用）。
     """
     c = signal_config() if cfg is None else {**DEFAULTS, **cfg}
     df = ind_df.reset_index(drop=True)
@@ -165,6 +187,8 @@ def compute_signal(
     as_of = pd.Timestamp(last["date"])
     close = float(last["close"])
     sig = Signal(stock_id=stock_id, date=str(as_of.date()), close=close, stance="insufficient")
+    # 下一個平日；台股國定假日不在這裡處理，報告會註明「下一個交易日」
+    sig.valid_until = str((as_of + pd.offsets.BDay(1)).date())
 
     need = max(int(c["slope_days"]), int(c["long_slope_days"]))
     required = ["ma20", "ma60", "macd_hist", "atr14"]
@@ -223,22 +247,40 @@ def compute_signal(
     sig.stop_loss = round_to_tick(stop, "down") if stop > 0 else None
     sig.sell_zone = (round_to_tick(sell_low, "up"), round_to_tick(sell_high, "up"))
 
+    # ---- 有沒有可執行的買點 ----
+    reasons = sig.no_buy_reasons
     if sig.stance != "bullish":
-        sig.notes.append("狀態不是偏多，不給買進區間")
-    elif sig.long_term_bearish:
-        sig.notes.append("長期趨勢轉空（跌破 60 日線且 60 日線往下），不給買進區間，避免越跌越買")
-    elif buy_low <= 0 or buy_low >= buy_high:
-        sig.notes.append("支撐離收盤太遠或太近，找不到合理的拉回買點")
+        reasons.append(f"狀態是{sig.stance_label}，不是偏多")
+    if sig.long_term_bearish:
+        reasons.append("長期趨勢轉空（跌破 60 日線且 60 日線往下），避免越跌越買")
+    if today is not None:
+        lag = len(pd.bdate_range(as_of, pd.Timestamp(today))) - 1
+        if lag > int(c["max_stale_days"]):
+            reasons.append(f"資料停在 {sig.date}，已落後 {lag} 個交易日（可能停牌或資料沒更新）")
+    vol_ma20 = last.get("vol_ma20")
+    min_vol = float(c["min_avg_volume_lots"]) * 1000
+    if vol_ma20 is None or pd.isna(vol_ma20) or float(vol_ma20) < min_vol:
+        avg = 0 if vol_ma20 is None or pd.isna(vol_ma20) else float(vol_ma20) / 1000
+        reasons.append(f"近 20 日平均成交 {avg:,.0f} 張，低於 {c['min_avg_volume_lots']:,} 張，太冷門不好買賣")
+
+    lo = round_to_tick(buy_low, "up") if buy_low > 0 else None
+    hi = round_to_tick(buy_high, "down")
+    if lo is None or lo > hi:
+        reasons.append("找不到合理的拉回買點（支撐離收盤太近或太遠）")
+    elif sig.stop_loss is None or not (sig.stop_loss < lo <= hi < sig.sell_zone[0]):
+        reasons.append("停損、買進、賣出價位的先後關係不成立")
     else:
-        mid = (buy_low + buy_high) / 2
-        rr = (sell_low - mid) / (mid - stop)
-        if rr < c["min_reward_risk"]:
-            sig.notes.append(f"報酬風險比 {rr:.1f} 低於 {c['min_reward_risk']}，不給買進區間")
-        else:
-            sig.buy_zone = (round_to_tick(buy_low, "up"), round_to_tick(buy_high, "down"))
-            if sig.buy_zone[0] > sig.buy_zone[1]:
-                sig.buy_zone = None
-                sig.notes.append("區間太窄，對齊價位後沒有空間")
+        cost_in = hi * (1 + FEE_RATE)
+        reward = sig.sell_zone[0] * (1 - FEE_RATE - TAX_RATE) - cost_in
+        risk = cost_in - sig.stop_loss * (1 - FEE_RATE - TAX_RATE)
+        sig.reward_risk = round(reward / risk, 2) if risk > 0 else None
+        if sig.reward_risk is None or sig.reward_risk < c["min_reward_risk"]:
+            reasons.append(
+                f"扣成本後報酬風險比 {sig.reward_risk} 低於 {c['min_reward_risk']}，賺的空間不夠大"
+            )
+
+    if not reasons:
+        sig.buy_zone = (lo, hi)
     return sig
 
 
@@ -257,9 +299,12 @@ def format_signal_text(sig: Signal, name: str = "") -> str:
         return "\n".join(lines)
     if sig.buy_zone:
         lines.append(f"・參考買進區間：{_zone(sig.buy_zone)}（拉回才買，不追高）")
+        lines.append(f"・只對 {sig.valid_until} 這個交易日有效；開盤直接高於區間就不追，低於停損就不買")
+    else:
+        lines.append("・不列買點：" + "；".join(sig.no_buy_reasons))
     lines.append(f"・參考賣出區間：{_zone(sig.sell_zone)}")
     if sig.stop_loss is not None:
-        lines.append(f"・停損：{sig.stop_loss:g}（跌破就認錯）")
+        lines.append(f"・停損參考：{sig.stop_loss:g}（收盤跌破就考慮出場；隔天不一定能按這個價位賣出）")
     lines.append("・依據：")
     lines += [f"    {'+' if r.points > 0 else '−' if r.points < 0 else '·'} {r.reason}" for r in sig.rules]
     lines += [f"・{n}" for n in sig.notes]

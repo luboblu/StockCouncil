@@ -72,6 +72,9 @@ def test_uptrend_is_bullish_with_buy_zone(uptrend):
     lo, hi = s.buy_zone
     assert s.stop_loss < lo <= hi <= s.close          # 拉回才買、停損在買點下方
     assert s.sell_zone[0] > hi                         # 賣出區間高於買進區間
+    assert s.has_buy_point and s.no_buy_reasons == []
+    assert s.reward_risk >= DEFAULTS["min_reward_risk"]
+    assert s.valid_until > s.date
     assert s.sell_zone[0] <= s.sell_zone[1]
     for p in (lo, hi, s.stop_loss, *s.sell_zone):
         assert round_to_tick(p) == p                   # 都是可以掛單的價位
@@ -83,7 +86,7 @@ def test_downtrend_is_bearish_without_buy_zone(downtrend):
     assert s.long_term_bearish
     assert s.buy_zone is None
     assert s.stop_loss is not None and s.sell_zone is not None   # 持有者仍有參考
-    assert any("不是偏多" in n for n in s.notes)
+    assert any("不是偏多" in n for n in s.no_buy_reasons)
 
 
 def test_long_term_bearish_blocks_buy_zone(downtrend):
@@ -91,14 +94,14 @@ def test_long_term_bearish_blocks_buy_zone(downtrend):
     s = compute_signal("9999", downtrend, cfg={"bullish_score": -6})
     assert s.stance == "bullish"
     assert s.buy_zone is None
-    assert any("長期趨勢轉空" in n for n in s.notes)
+    assert any("長期趨勢轉空" in n for n in s.no_buy_reasons)
 
 
 def test_reward_risk_guard(uptrend):
     s = compute_signal("9999", uptrend, cfg={"min_reward_risk": 50})
     assert s.stance == "bullish"
     assert s.buy_zone is None
-    assert any("報酬風險比" in n for n in s.notes)
+    assert any("報酬風險比" in n for n in s.no_buy_reasons)
 
 
 def test_insufficient_history():
@@ -188,6 +191,8 @@ def test_format_signal_text(uptrend, downtrend):
     assert "偏多" in up and "參考買進區間" in up and "停損" in up
     down = format_signal_text(compute_signal("9999", downtrend, cfg={}))
     assert "偏空" in down and "參考買進區間" not in down
+    assert "不列買點" in down
+    assert "隔天不一定能按這個價位賣出" in down
 
 
 def test_signal_command_reads_db(temp_db, random_walk_price, capsys, monkeypatch):
@@ -206,3 +211,60 @@ def test_signal_command_reads_db(temp_db, random_walk_price, capsys, monkeypatch
     monkeypatch.setattr(sys, "argv", ["main.py", "signal", "1234"])
     main.main()
     assert "請先執行 python main.py fetch 1234" in capsys.readouterr().out
+
+
+
+# ---------------------------------------------------------------- 不出買點的條件（dots 審查 PR #1 第 1 點）
+
+def test_stale_data_blocks_buy_point(uptrend):
+    last = uptrend["date"].iloc[-1]
+    fresh = compute_signal("9999", uptrend, cfg={}, today=last + pd.offsets.BDay(1))
+    assert fresh.has_buy_point
+    stale = compute_signal("9999", uptrend, cfg={}, today=last + pd.offsets.BDay(10))
+    assert stale.stance == "bullish"                   # 方向不變
+    assert not stale.has_buy_point                     # 但不列買點
+    assert any("落後 10 個交易日" in r for r in stale.no_buy_reasons)
+
+
+def test_illiquid_stock_blocks_buy_point():
+    thin = ind(100 * 1.004 ** np.arange(150), volume=200_000)   # 平均 200 張
+    s = compute_signal("9999", thin, cfg={})
+    assert s.stance == "bullish"
+    assert not s.has_buy_point
+    assert any("200 張" in r for r in s.no_buy_reasons)
+
+
+def test_reward_risk_uses_buy_high_after_costs(uptrend):
+    from stock_agents.signals.engine import FEE_RATE, TAX_RATE
+
+    s = compute_signal("9999", uptrend, cfg={})
+    hi = s.buy_zone[1]
+    cost_in = hi * (1 + FEE_RATE)
+    expected = (s.sell_zone[0] * (1 - FEE_RATE - TAX_RATE) - cost_in) / (cost_in - s.stop_loss * (1 - FEE_RATE - TAX_RATE))
+    assert s.reward_risk == pytest.approx(expected, abs=0.01)
+    # 不扣成本、用中價會算得比較樂觀，這裡確認我們用的是較保守的算法
+    mid = sum(s.buy_zone) / 2
+    assert s.reward_risk < (s.sell_zone[0] - mid) / (mid - s.stop_loss)
+
+
+def test_reasons_accumulate(downtrend):
+    thin = compute_indicators(make_price_df(100 * 0.996 ** np.arange(150), volume=100_000))
+    s = compute_signal("9999", thin, cfg={}, today=thin["date"].iloc[-1] + pd.offsets.BDay(8))
+    text = "；".join(s.no_buy_reasons)
+    for key in ("不是偏多", "長期趨勢轉空", "落後", "太冷門"):
+        assert key in text
+
+
+def test_valid_until_skips_weekend():
+    df = ind(100 * 1.004 ** np.arange(150))
+    friday = df[df["date"].dt.dayofweek == 4].index[-1]
+    s = compute_signal("9999", df.iloc[: friday + 1], cfg={})
+    assert pd.Timestamp(s.valid_until).dayofweek == 0   # 週五的訊號對下週一有效
+
+
+def test_buy_point_text_mentions_gap_rule(uptrend):
+    from stock_agents.signals import format_signal_text
+
+    text = format_signal_text(compute_signal("9999", uptrend, cfg={}))
+    assert "開盤直接高於區間就不追" in text
+    assert "這個交易日有效" in text
