@@ -313,6 +313,7 @@ WATCHLIST = [str(s) for s in CONFIG["watchlist"]]
 with st.sidebar:
     st.markdown("## 📊 StockCouncil")
     st.caption("多 Agent 台股分析")
+    page = st.radio("頁面", ["每日訊號報告", "個股分析"], horizontal=True)
     st.divider()
 
     def _apply_pill():
@@ -328,6 +329,64 @@ with st.sidebar:
                      help="快速＝技術面分析師 1 次呼叫；完整＝四分析師＋多空辯論＋經理＋風控")
     go_btn = st.button("開始分析", type="primary", use_container_width=True)
     st.caption("資料過期時會自動更新")
+
+
+# ---------- 每日訊號報告 ----------
+
+def render_daily_report() -> None:
+    """和 CLI、Telegram 用同一份 DailyReport；提醒一律來自 rep.warnings"""
+    from stock_agents.report.daily import DISCLAIMER, GLOSSARY, build_daily_report, card_lines, collect_signals
+    from stock_agents.universe import members
+
+    st.markdown("### 📈 每日訊號報告")
+    use_llm = st.checkbox("用 AI 寫白話理由（一天一次；失敗會自動改用程式模板）", value=False)
+    if not st.button("產生今日報告", type="primary"):
+        st.info("按「產生今日報告」。資料請先用 python main.py fetch --all 更新")
+        return
+    ids = [m.stock_id for m in members()]
+    with st.spinner("計算訊號與回測中..."):
+        signals, regime, missing = collect_signals(ids)
+        if not signals:
+            st.error("沒有任何股票有資料，請先執行 python main.py fetch --all")
+            return
+        try:
+            from stock_agents.backtest.signal_backtest import backtest_from_db
+
+            backtest, _ = backtest_from_db(ids, None)
+        except Exception as e:
+            st.caption(f"回測沒有成功：{e}")
+            backtest = None
+        rep = build_daily_report(signals, regime=regime, backtest=backtest, use_llm=use_llm)
+
+    st.caption(f"{rep.as_of} 盤後，供 {rep.valid_for or '下一個交易日'} 參考｜{rep.market_line}")
+    if rep.backtest_headline:
+        st.markdown(f"**回測**：{rep.backtest_headline}")
+    for w in rep.warnings:
+        st.warning(w)
+    if missing:
+        st.caption("沒有資料：" + "、".join(missing))
+    if rep.holdings:
+        st.markdown("#### 你手上的股票")
+        for c in rep.holdings:
+            st.text("\n".join(card_lines(c)))
+    st.markdown("#### 有參考買點")
+    if not rep.featured:
+        st.write("今天沒有")
+    for c in rep.featured:
+        st.text("\n".join(card_lines(c)))
+    if rep.others:
+        st.markdown("#### 觀望")
+        for c in rep.others:
+            st.write(f"{c.signal.stock_id} {c.name}：{c.signal.stance_label}，{c.reason}")
+    with st.expander("📖 名詞"):
+        for g in GLOSSARY:
+            st.write("・" + g)
+    st.caption(DISCLAIMER)
+
+
+if page == "每日訊號報告":
+    render_daily_report()
+    st.stop()
 
 
 # ---------- 主畫面 ----------

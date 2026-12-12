@@ -37,8 +37,15 @@ python main.py paper run 2330    # 單檔：更新資料 → council → 虛擬�
 python main.py paper run --all   # 整個 watchlist（5 檔 ≈ 50 次 LLM 呼叫/天）
 python main.py paper status     # 模擬帳戶現況
 
-# 8. 網頁介面（主要使用方式）
+# 8. 每日訊號報告（新手主要看這個）
+python main.py report            # 訊號 + 回測提醒 + 白話理由（AI 一天一次；失敗或寫錯自動改用程式模板）
+python main.py report --no-llm   # 不呼叫 AI
+python main.py report --send     # 另外推播摘要到 Telegram（不含持股明細）
+
+# 9. 網頁介面
+
 streamlit run dashboard/app.py
+# 側欄「每日訊號報告」：和 CLI、Telegram 同一份內容與提醒
 # 🔍 個股分析：輸入任意台股代號 → K線圖 + AI 評分卡 + 操作建議（進場/目標/停損）+ 短期方向預測
 #    「快速技術分析」約 30 秒（1 次 LLM 呼叫）；「完整 AI 決策」約 3-4 分鐘（四分析師+辯論+風控）
 # 另有：模擬帳戶 / 決策鏈（含辯論全文）/ Agent 報告

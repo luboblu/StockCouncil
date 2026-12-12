@@ -558,6 +558,57 @@ def run_signal_backtest(
                                 exploratory, notes)
 
 
+# ---------------------------------------------------------------- 從資料庫跑
+
+def backtest_from_db(stock_ids: list, months: Optional[int] = None):
+    """從 SQLite 讀日K、法人、大盤、配息後回測；回傳 (報告或 None, 要顯示的訊息)"""
+    from stock_agents.db import database
+    from stock_agents.universe import is_etf, load_membership
+
+    cfg = backtest_config()
+    bench_id = str(cfg["benchmark"])
+    messages = []
+
+    def load(table: str, sid: str):
+        try:
+            return database.load_dataframe(table, sid)
+        except Exception:  # 還沒抓過資料時資料表不存在
+            return None
+
+    prices, chips, divs = {}, {}, {}
+    div_table_ok = True
+    for sid in dict.fromkeys(list(stock_ids) + [bench_id]):
+        price = load("daily_price", sid)
+        if price is None or price.empty:
+            messages.append(f"{sid}：資料庫沒有日K，略過（先執行 python main.py fetch {sid}）")
+            continue
+        prices[sid] = price
+        chips[sid] = load("institutional_investors", sid)
+        d = load("dividend_result", sid)
+        if d is None:
+            div_table_ok = False
+        divs[sid] = d
+    targets = {sid: p for sid, p in prices.items() if sid in stock_ids}
+    if not targets:
+        messages.append("指定的股票都沒有日K資料，請先執行 python main.py fetch --all")
+        return None, messages
+
+    end = max(pd.to_datetime(p["date"]).max() for p in prices.values())
+    start = end - pd.DateOffset(months=int(months or cfg["months"]))
+    market = load("market_index", "TAIEX")
+    rep = run_signal_backtest(
+        targets, start, end,
+        chips=chips,
+        market=market if market is not None and not market.empty else None,
+        dividends=divs if div_table_ok else None,
+        benchmark_price=prices.get(bench_id),
+        etf_ids=[s for s in prices if is_etf(s)],
+        membership=load_membership(),
+        cfg=cfg,
+    )
+    return rep, messages
+
+
 # ---------------------------------------------------------------- 文字輸出
 
 def _period_lines(p: PeriodResult, min_samples: int) -> list[str]:

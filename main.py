@@ -7,6 +7,7 @@
   python main.py signal 2330         每日訊號：偏多/中性/偏空與參考價位（純程式，免 LLM）
   python main.py signal --all        watchlist 全部股票的訊號
   python main.py backtest-signals    訊號回測：樣本內外分開，和 0050 含息比較（純程式，免 LLM）
+  python main.py report [--send]     每日訊號報告：訊號 + 回測提醒 + 白話理由（AI 一天一次，失敗退回模板）
   python main.py analyze 2330        技術面分析師 Agent 分析（需 Claude Code 登入或 API key）
   python main.py analyze --all       分析 watchlist 全部股票（Phase 2 驗收）
   python main.py council 2330        完整多 Agent 決策流程（Phase 3 驗收）
@@ -165,64 +166,41 @@ def cmd_backtest(stock_id: str, strategy_name: str, months: int, freq: int | Non
 
 def cmd_backtest_signals(stock_ids: list[str], months: int | None) -> None:
     """訊號回測（純程式，免 LLM）：樣本內外分開，和 0050 含息比較"""
-    import pandas as pd
+    from stock_agents.backtest.signal_backtest import backtest_from_db, format_signal_backtest
 
-    from stock_agents.backtest.signal_backtest import (
-        backtest_config,
-        format_signal_backtest,
-        run_signal_backtest,
-    )
-    from stock_agents.db import database
-    from stock_agents.universe import is_etf, load_membership
-
-    cfg = backtest_config()
-    bench_id = str(cfg["benchmark"])
-
-    def load(table: str, sid: str):
-        try:
-            return database.load_dataframe(table, sid)
-        except Exception:  # 還沒抓過資料時資料表不存在
-            return None
-
-    prices, chips, divs = {}, {}, {}
-    div_table_ok = True
-    for sid in dict.fromkeys(list(stock_ids) + [bench_id]):
-        price = load("daily_price", sid)
-        if price is None or price.empty:
-            print(f"{sid}：資料庫沒有日K，略過（先執行 python main.py fetch {sid}）")
-            continue
-        prices[sid] = price
-        chips[sid] = load("institutional_investors", sid)
-        d = load("dividend_result", sid)
-        if d is None:
-            div_table_ok = False
-        divs[sid] = d
-    if not prices:
-        print("沒有任何日K資料，請先執行 python main.py fetch --all")
+    rep, messages = backtest_from_db(stock_ids, months)
+    for m in messages:
+        print(m)
+    if rep is None:
         sys.exit(1)
-
-    end = max(pd.to_datetime(p["date"]).max() for p in prices.values())
-    n_months = months or int(cfg["months"])
-    start = end - pd.DateOffset(months=n_months)
-    market = load("market_index", "TAIEX")
-    bench = prices.get(bench_id)
-    targets = {sid: p for sid, p in prices.items() if sid in stock_ids}
-    if not targets:
-        print("指定的股票都沒有日K資料")
-        sys.exit(1)
-
-    rep = run_signal_backtest(
-        targets, start, end,
-        chips=chips,
-        market=market if market is not None and not market.empty else None,
-        dividends=divs if div_table_ok else None,
-        benchmark_price=bench,
-        etf_ids=[s for s in prices if is_etf(s)],
-        membership=load_membership(),
-        cfg=cfg,
-    )
     print(format_signal_backtest(rep))
 
+
+def cmd_report(stock_ids: list[str], use_llm: bool, with_backtest: bool, send: bool) -> None:
+    """每日訊號報告：訊號 + 回測提醒 + 白話理由（一天一次 LLM，失敗退回模板）"""
+    from stock_agents.report.daily import build_daily_report, collect_signals, format_report_text, format_telegram
+
+    signals, regime, missing = collect_signals(stock_ids)
+    for sid in missing:
+        print(f"{sid}：資料庫沒有資料，請先執行 python main.py fetch {sid}")
+    if not signals:
+        print("沒有任何股票有資料，請先執行 python main.py fetch --all")
+        sys.exit(1)
+    backtest = None
+    if with_backtest:
+        from stock_agents.backtest.signal_backtest import backtest_from_db
+
+        try:
+            backtest, _ = backtest_from_db(stock_ids, None)
+        except Exception as e:  # 資料太少等狀況：報告照出，提醒「沒有回測」
+            print(f"（回測沒有成功：{e}）")
+    rep = build_daily_report(signals, regime=regime, backtest=backtest, use_llm=use_llm)
+    print(format_report_text(rep))
+    if send:
+        from stock_agents.notify import telegram
+
+        ok = telegram.send(format_telegram(rep))
+        print("\n已推播到 Telegram" if ok else "\nTelegram 沒有設定或推播失敗（.env 的 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID）")
 
 def cmd_paper_run(stock_ids: list[str]) -> None:
     _require_credentials()
@@ -359,6 +337,11 @@ def main() -> None:
     p_bts.add_argument("--all", action="store_true", help="選股範圍全部")
     p_bts.add_argument("--months", type=int, default=None, help="回測期間（月），預設看 config 的 backtest_signals.months")
 
+    p_rep = sub.add_parser("report", help="每日訊號報告（白話理由一天一次 AI 呼叫，失敗會退回模板）")
+    p_rep.add_argument("--no-llm", action="store_true", help="不呼叫 AI，理由全部用程式模板")
+    p_rep.add_argument("--no-backtest", action="store_true", help="不跑回測（報告會提醒沒有回測）")
+    p_rep.add_argument("--send", action="store_true", help="另外推播摘要到 Telegram（不含持股明細）")
+
     p_paper = sub.add_parser("paper", help="模擬交易")
     paper_sub = p_paper.add_subparsers(dest="paper_command", required=True)
     p_pr = paper_sub.add_parser("run", help="跑一次模擬交易循環")
@@ -383,6 +366,10 @@ def main() -> None:
         if not args.stock_id:
             args.all = True
         cmd_backtest_signals(resolve_targets(args), args.months)
+    elif args.command == "report":
+        from stock_agents.universe import members
+
+        cmd_report([m.stock_id for m in members()], not args.no_llm, not args.no_backtest, args.send)
     elif args.command == "paper":
         if args.paper_command == "run":
             targets = [args.stock_id] if args.stock_id else [str(s) for s in CONFIG["watchlist"]]
