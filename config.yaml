@@ -34,7 +34,7 @@ universe:
 
 # 資料抓取
 data:
-  history_years: 2          # 抓幾年歷史日K
+  history_years: 4          # 抓幾年歷史日K（訊號回測 36 個月 + 指標暖身，需要約 4 年）
   db_path: "data/stock.db"  # SQLite 位置
 
 # LLM 後端
@@ -81,3 +81,16 @@ signals:
     enabled: true
     ma_days: 60
     max_stale_days: 3
+
+# 訊號回測（python main.py backtest-signals；只給回測用的虛擬資金規則，不是配置建議）
+backtest_signals:
+  months: 36                # 回測期間：最近 36 個月；前 2/3 樣本內、後 1/3 樣本外
+  in_sample_ratio: 0.667
+  initial_capital: 1000000  # 虛擬起始資金（策略與 0050 相同）
+  max_positions: 5          # 同時最多 5 檔，每檔約權益 1/5
+  min_fee: 20               # 手續費最低 20 元
+  max_daily: 15             # 每天最多挑幾檔有買點的（和每日報告同一套挑選規則）
+  horizon_days: 20          # 歷史頻率：看訊號後第 20 個交易日
+  min_samples: 30           # 歷史頻率樣本少於 30 次不顯示百分比
+  max_suspend_days: 20      # 持股連續 20 個交易日沒成交（停牌、下市）就以最後收盤價出場
+  benchmark: "0050"         # 比較對象（含息）

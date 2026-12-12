@@ -1,0 +1,312 @@
+"""訊號回測（B3）：成交規則、資金曲線、0050 比較、防偷看（全部離線假資料）"""
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from stock_agents.backtest import signal_backtest as sb
+from stock_agents.signals.engine import Signal
+from tests.conftest import make_price_df
+
+CFG = {**sb.DEFAULTS, "max_positions": 1, "max_suspend_days": 3}
+
+
+def bars(rows, start="2025-01-02", stock_id="1111"):
+    """rows: [(open, high, low, close), ...] → FinMind 日K"""
+    dates = pd.bdate_range(start=start, periods=len(rows))
+    o, h, l, c = zip(*rows)
+    return pd.DataFrame({
+        "date": dates.strftime("%Y-%m-%d"), "stock_id": stock_id, "Trading_Volume": 2_000_000,
+        "Trading_money": 0, "open": o, "max": h, "min": l, "close": c, "spread": 0.0, "Trading_turnover": 1,
+    })
+
+
+class StubStock(sb._Stock):
+    """只在指定日期給「有買點」的訊號，其餘中性；用來單獨驗成交規則"""
+
+    def __init__(self, price, signal_days=(0,), bearish_days=(), buy=(95, 100), stop=90, target=120):
+        super().__init__("1111", price, None, etf=False)
+        self.signal_dates = {self.ind["date"].iloc[i] for i in signal_days}
+        self.bearish_dates = {self.ind["date"].iloc[i] for i in bearish_days}
+        self.buy, self.stop, self.target = buy, stop, target
+
+    def signal(self, d, market, cfg):
+        close = float(self.bar(d)["close"])
+        if d in self.bearish_dates:
+            return Signal("1111", str(d.date()), close, "bearish", score=-4)
+        if d in self.signal_dates:
+            return Signal("1111", str(d.date()), close, "bullish", score=4, buy_zone=self.buy,
+                          stop_loss=self.stop, sell_zone=(self.target, self.target + 2), avg_volume_lots=2000)
+        return Signal("1111", str(d.date()), close, "neutral", score=0)
+
+
+def run(rows, **kw):
+    stock = StubStock(bars(rows), **kw)
+    dates = list(stock.ind["date"])
+    return sb.simulate_period({"1111": stock}, dates, "test", CFG)
+
+
+FLAT = (100, 101, 99, 100)
+
+
+# ---------------------------------------------------------------- 成交規則
+
+def test_gap_above_buy_zone_does_not_fill():
+    r = run([FLAT, (101, 103, 96, 98), FLAT, FLAT])
+    assert r.trades == []
+
+
+def test_open_below_stop_does_not_buy():
+    r = run([FLAT, (89, 92, 88, 91), FLAT, FLAT])
+    assert r.trades == []
+
+
+def test_fill_at_open_inside_zone():
+    r = run([FLAT, (98, 101, 97, 100), FLAT, FLAT])
+    t = r.trades[0]
+    assert t.entry_price == 98 and t.exit_date is None
+    assert t.shares == int(1_000_000 // (98 * (1 + sb.FEE_RATE)))
+
+
+def test_same_day_buy_and_stop_counts_as_stopped():
+    r = run([FLAT, (98, 101, 89, 95), FLAT, FLAT])
+    t = r.trades[0]
+    assert t.entry_date == t.exit_date and t.exit_price == 90
+    assert "先買到再停損" in t.exit_reason
+
+
+def test_stop_beats_target_on_same_bar():
+    r = run([FLAT, (98, 101, 97, 100), (100, 125, 85, 110), FLAT])
+    t = r.trades[0]
+    assert t.exit_price == 90 and "停損" in t.exit_reason
+
+
+def test_gap_down_through_stop_exits_at_open():
+    r = run([FLAT, (98, 101, 97, 100), (85, 86, 80, 82), FLAT])
+    t = r.trades[0]
+    assert t.exit_price == 85 and "跳空" in t.exit_reason
+
+
+def test_take_profit_at_target():
+    r = run([FLAT, (98, 101, 97, 100), (110, 121, 105, 118), FLAT])
+    t = r.trades[0]
+    assert t.exit_price == 120 and "停利" in t.exit_reason
+    assert t.pnl > 0
+
+
+def test_locked_limit_up_cannot_buy():
+    # 前一天收盤 90.9，隔天一價漲停 99.9（+9.9%），價格在買進區間內也買不到
+    r = run([(90.9, 90.9, 90.9, 90.9), (99.9, 99.9, 99.9, 99.9), FLAT], buy=(95, 100))
+    assert r.trades == []
+
+
+def test_locked_limit_down_cannot_sell_until_next_day():
+    rows = [FLAT, (98, 101, 97, 100), (90.1, 90.1, 90.1, 90.1), (85, 86, 80, 82), FLAT]
+    r = run(rows, stop=91)
+    t = r.trades[0]
+    # 第 3 天跌停鎖死賣不掉，第 4 天開盤跳空出場
+    assert t.exit_date == str(pd.bdate_range("2025-01-02", periods=5)[3].date())
+    assert t.exit_price == 85
+
+
+def test_bearish_signal_exits_next_open():
+    r = run([FLAT, (98, 101, 97, 100), (100, 102, 99, 101), (103, 104, 102, 103), FLAT], bearish_days=(2,))
+    t = r.trades[0]
+    assert t.exit_price == 103 and "偏空" in t.exit_reason
+
+
+def test_delisted_stock_exits_at_last_close():
+    # 這檔第 3 天後沒有資料，另一檔繼續有交易日
+    held = StubStock(bars([FLAT, (98, 101, 97, 100), (100, 101, 99, 97)]))
+    other = sb._Stock("2222", bars([FLAT] * 10, stock_id="2222"), None, etf=False)
+    dates = list(other.ind["date"])
+    r = sb.simulate_period({"1111": held, "2222": other}, dates, "test", CFG)
+    t = [x for x in r.trades if x.stock_id == "1111"][0]
+    assert t.exit_price == 97 and "停牌或下市" in t.exit_reason
+
+
+def test_final_equity_deducts_exit_costs():
+    r = run([FLAT, (98, 101, 97, 100), FLAT, (100, 101, 99, 100)])
+    t = r.trades[0]
+    cash = 1_000_000 - t.cost
+    expected = cash + sb.sell_proceeds(100, t.shares, False, 20)
+    assert r.final_equity == round(expected, 0)
+    assert r.final_equity < cash + 100 * t.shares
+
+
+def test_dividend_credited_to_holder():
+    stock = StubStock(bars([FLAT, (98, 101, 97, 100), FLAT, FLAT]))
+    dates = list(stock.ind["date"])
+    divs = {"1111": pd.DataFrame({"date": [dates[2]], "cash": [2.0]})}
+    r = sb.simulate_period({"1111": stock}, dates, "test", CFG, dividends=divs)
+    t = r.trades[0]
+    assert t.dividends == 2.0 * t.shares
+
+
+# ---------------------------------------------------------------- 費用與配息格式
+
+def test_costs_min_fee_and_etf_tax():
+    assert sb.buy_cost(10, 100, 20) == 1000 + 20
+    stock = sb.sell_proceeds(100, 1000, False, 20)
+    etf = sb.sell_proceeds(100, 1000, True, 20)
+    assert round(etf - stock, 2) == round(100_000 * (0.003 - 0.001), 2)
+
+
+def test_normalize_dividend_formats():
+    res = sb.normalize_dividends(pd.DataFrame({
+        "date": ["2025-07-18"], "stock_id": ["0050"], "before_price": [190.0], "after_price": [189.0],
+    }))
+    assert res["cash"].tolist() == [1.0]
+    pol = sb.normalize_dividends(pd.DataFrame({
+        "CashExDividendTradingDate": ["2025-01-17"], "CashEarningsDistribution": [2.5], "CashStatutorySurplus": [0.5],
+    }))
+    assert pol["cash"].tolist() == [3.0]
+    assert sb.normalize_dividends(pd.DataFrame({"foo": [1]})) is None
+    assert sb.normalize_dividends(None) is None
+
+
+# ---------------------------------------------------------------- 完整回測
+
+def universe(n_days=420, seed=3):
+    rng = np.random.default_rng(seed)
+    prices = {}
+    for sid in ["1101", "1102", "1103", "0050"]:
+        closes = 100 * np.cumprod(1 + rng.normal(0.0008, 0.018, n_days))
+        prices[sid] = make_price_df(closes, stock_id=sid, volume=2_000_000)
+    return prices
+
+
+def chips_for(price, seed=0):
+    rng = np.random.default_rng(seed)
+    rows = []
+    for d in price["date"]:
+        for name in ("Foreign_Investor", "Investment_Trust"):
+            rows.append({"date": d, "name": name, "buy": int(rng.integers(0, 3_000_000)),
+                         "sell": int(rng.integers(0, 3_000_000))})
+    return pd.DataFrame(rows)
+
+
+def full_run(prices, chips=None, dividends="default", **kw):
+    if dividends == "default":
+        dividends = {sid: pd.DataFrame(columns=["date", "cash"]) for sid in prices}
+        dividends["0050"] = pd.DataFrame({"date": ["2024-07-18", "2025-01-17"], "cash": [1.0, 1.2]})
+    return sb.run_signal_backtest(prices, "2024-06-01", "2025-08-29", chips=chips, dividends=dividends,
+                                  benchmark_price=prices["0050"], etf_ids=["0050"], exploratory=True,
+                                  cfg={}, **kw)
+
+
+def before(rep, cutoff):
+    cutoff = str(pd.Timestamp(cutoff).date())
+    logs = [(l.date, l.stock_id, l.stance, l.buy_zone, l.stop_loss, l.sell_zone)
+            for p in (rep.in_sample, rep.out_sample) for l in p.signal_log if l.date <= cutoff]
+    trades = [(t.stock_id, t.entry_date, t.entry_price, t.shares,
+               t.exit_date if t.exit_date and t.exit_date <= cutoff else None)
+              for p in (rep.in_sample, rep.out_sample) for t in p.trades if t.entry_date <= cutoff]
+    return logs, trades
+
+
+CUTOFF = "2024-12-02"
+
+
+def test_report_has_both_periods_and_headline():
+    rep = full_run(universe())
+    assert rep.in_sample.end < rep.out_sample.start
+    assert rep.out_sample.benchmark is not None and rep.comparable
+    assert rep.headline.startswith("樣本外")
+    assert ("贏過 0050" in rep.headline) or ("沒有贏過 0050" in rep.headline)
+    text = sb.format_signal_backtest(rep)
+    assert "不是勝率" in text or "不顯示上漲比例" in text
+    assert "探索性" in text
+
+
+def test_future_chips_do_not_change_past():
+    prices = universe()
+    chips = {sid: chips_for(p, i) for i, (sid, p) in enumerate(prices.items())}
+    base = full_run(prices, chips)
+    leaked = {}
+    for sid, c in chips.items():
+        c = c.copy()
+        future = pd.to_datetime(c["date"]) > pd.Timestamp(CUTOFF)
+        c.loc[future, "buy"] = 0          # 未來改成全面賣超
+        c.loc[future, "sell"] = 50_000_000
+        leaked[sid] = c
+    changed = full_run(prices, leaked)
+    assert before(base, CUTOFF) == before(changed, CUTOFF)
+    assert len(before(base, CUTOFF)[0]) > 100
+
+
+def test_future_bars_do_not_change_past():
+    prices = universe()
+    base = full_run(prices)
+    edited = {}
+    for sid, p in prices.items():
+        p = p.copy()
+        future = pd.to_datetime(p["date"]) > pd.Timestamp(CUTOFF)
+        for col in ("open", "max", "min", "close"):
+            p.loc[future, col] = (p.loc[future, col] * 1.5).round(2)   # 未來暴漲
+        edited[sid] = p
+    changed = full_run(edited)
+    assert before(base, CUTOFF) == before(changed, CUTOFF)
+
+
+def test_missing_dividends_marks_not_comparable():
+    rep = full_run(universe(), dividends=None)
+    assert not rep.comparable
+    assert "無法公平比較" in rep.headline
+    assert "無法公平比較" in sb.format_signal_backtest(rep)
+
+
+def test_missing_0050_dividends_over_long_period_not_comparable():
+    prices = universe()
+    divs = {sid: pd.DataFrame(columns=["date", "cash"]) for sid in prices}
+    rep = full_run(prices, dividends=divs)
+    assert not rep.comparable
+    assert any("0050" in n for n in rep.comparability_notes)
+
+
+def test_benchmark_includes_dividends():
+    prices = universe()
+    with_div = full_run(prices)
+    no_div = {sid: pd.DataFrame(columns=["date", "cash"]) for sid in prices}
+    without = full_run(prices, dividends=no_div)
+    assert with_div.in_sample.benchmark.dividends > 0
+    assert with_div.in_sample.benchmark.final_equity > without.in_sample.benchmark.final_equity
+
+
+def test_frequency_hidden_below_min_samples():
+    rep = sb.run_signal_backtest(universe(), "2024-06-01", "2025-08-29", benchmark_price=None,
+                                 exploratory=True, cfg={"min_samples": 100_000})
+    assert rep.out_sample.freq_up_pct is None
+    assert "不顯示上漲比例" in sb.format_signal_backtest(rep, min_samples=100_000)
+
+
+def test_frequency_only_counts_full_horizon_inside_period():
+    rep = full_run(universe())
+    o = rep.out_sample
+    end = pd.Timestamp(o.end)
+    # 期間最後 20 個交易日的買點訊號不能算進樣本
+    late = [l for l in o.signal_log if l.buy_zone is not None and pd.Timestamp(l.date) > end - pd.offsets.BDay(20)]
+    all_buy = [l for l in o.signal_log if l.buy_zone is not None]
+    assert o.freq_samples <= len(all_buy) - len(late)
+
+
+def test_too_short_period_raises():
+    with pytest.raises(ValueError):
+        sb.run_signal_backtest(universe(), "2025-08-25", "2025-08-29", cfg={})
+
+
+# ---------------------------------------------------------------- CLI
+
+def test_backtest_signals_cli(temp_db, capsys, monkeypatch):
+    import main
+    from stock_agents.db import database
+
+    prices = universe()
+    for sid, p in prices.items():
+        database.save_dataframe(p, "daily_price", sid)
+    monkeypatch.setitem(main.CONFIG, "backtest_signals", {"months": 12})
+    main.cmd_backtest_signals(["1101", "1102", "1103"], None)
+    out = capsys.readouterr().out
+    assert out.startswith("樣本外")
+    assert "無法公平比較" in out          # 沒抓配息資料

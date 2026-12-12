@@ -30,6 +30,7 @@ python main.py council --all
 # 6. 歷史回測（Phase 4）
 python main.py backtest 2330 --strategy rule              # 均線基準策略，免 API 費，逐日決策
 python main.py backtest 2330 --strategy llm --months 6    # LLM 技術面策略，每週決策一次（抽樣控制成本）
+python main.py backtest-signals                           # 每日訊號回測：樣本內外分開，和 0050 含息比較（免 LLM）
 
 # 7. 模擬交易（Phase 5）
 python main.py paper run 2330    # 單檔：更新資料 → council → 虛擬下單 → Telegram 推播
@@ -98,6 +99,16 @@ schtasks /Create /TN "StockCouncil-Paper" /SC WEEKLY /D MON,TUE,WED,THU,FRI /ST 
 - 月營收套用 40 天公告延遲才可見；三大法人為每日盤後公布，可用到當日
 - 買進以隔日開盤價成交（開盤偏離建議價 +2% 則放棄）；停損/停利以每日高低價檢查，同日雙觸以停損優先
 - 免費層 FinMind 無還原股價（贊助會員限定），現金股利除息日會有小幅失真；大盤基準用免費的加權報酬指數（含息）
+
+訊號回測（`backtest-signals`，計畫 §4.4）另外做到：
+
+- 第 t 日收盤出訊號、最早 t+1 開盤成交；開盤高於買進區間不追、低於停損不買；一價漲跌停無法成交
+- 同一根 K 線碰到買點與停損算「先買到再停損」，碰到停損與停利先算停損
+- 策略與 0050 用同一套虛擬資金規則（100 萬、最多 5 檔、整股、扣手續費與證交稅、期末扣出場成本），配息都記成現金
+- 前 2/3 樣本內、後 1/3 樣本外各自從頭算，報告開頭放樣本外；沒有配息資料時標「無法公平比較」
+- 「歷史頻率」是有買點的訊號 20 個交易日後上漲的比例，不是勝率；樣本少於 30 次不顯示
+- 沒設定歷史成分名單（`universe.membership_file`）時，結果標成「探索性」
+- 兩個防偷看測試：插入未來的法人資料、改動未來的 K 線，過去的訊號與交易都不能變
 
 ## 核心設計原則
 
