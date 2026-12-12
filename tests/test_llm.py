@@ -169,3 +169,26 @@ def test_run_agent_saves_report_without_anthropic(fake_cli, temp_db):
     assert row[1].startswith("claude_cli:")
     assert json.loads(row[2])["trend"] == "bullish"
     assert "anthropic" not in sys.modules
+
+
+def test_require_credentials_follows_backend(monkeypatch):
+    import main
+
+    monkeypatch.delenv("STOCKCOUNCIL_LLM_BACKEND", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+
+    # claude_cli：找得到執行檔就通過，不需要 API 金鑰
+    monkeypatch.setitem(CONFIG, "llm", {"backend": "claude_cli", "cli_path": FAKE_CLI})
+    main._require_credentials()
+
+    monkeypatch.setitem(CONFIG, "llm", {"backend": "claude_cli", "cli_path": "/no/such/claude"})
+    with pytest.raises(SystemExit):
+        main._require_credentials()
+
+    # api：沒有金鑰要擋下
+    monkeypatch.setitem(CONFIG, "llm", {"backend": "api"})
+    with pytest.raises(SystemExit):
+        main._require_credentials()
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    main._require_credentials()
