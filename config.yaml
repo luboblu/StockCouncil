@@ -94,3 +94,12 @@ backtest_signals:
   min_samples: 30           # 歷史頻率樣本少於 30 次不顯示百分比
   max_suspend_days: 20      # 持股連續 20 個交易日沒成交（停牌、下市）就以最後收盤價出場
   benchmark: "0050"         # 比較對象（含息）
+
+# 持股（計畫 §4.3）：把元大匯出的庫存檔（CSV 或 Excel）放進 portfolio/ 資料夾，不會上傳
+# 欄位名稱會自動比對；對不到時在 columns 指定，例如 {stock_id: 股票代號, shares: 庫存股數, cost: 成本均價}
+portfolio:
+  folder: portfolio
+  file: null                # 指定檔名；null = 用資料夾裡最新的檔案
+  columns: {}
+  stops: {}                 # 你自己設定的警戒價，例如 {"2317": 200}；系統不會改
+  trailing_stop: true       # 沒自己設定時：第一次列入持股那天記錄停損，之後只往上調

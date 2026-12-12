@@ -3,8 +3,8 @@
 提醒（warnings）只在這裡產生一次，三個介面都從 DailyReport.warnings 取，
 所以「無效訊號、樣本不足、無法公平比較、AI 說明失敗」的提醒在三個地方一致。
 
-持股（C2）還沒接上：報告先只有「有參考買點」與「觀望」兩段。
-Telegram 只送摘要，不送任何持股明細。
+持股（C2）：股數、成本只在本機顯示（show_holding_details），不送進 LLM（持股的理由一律用
+程式模板）、不進 Telegram（只送「哪幾檔有警示」）。
 """
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from typing import Optional
 
 import pandas as pd
 
-from stock_agents.report.explain import Explanations, explain
+from stock_agents.report.explain import Explanations, explain, template_reason
 
 DISCLAIMER = "⚠️ 僅供參考，不是投資建議；系統不會幫你下單。"
 
@@ -32,6 +32,17 @@ class StockCard:
     reason: str
     reason_source: str           # llm / template
     frequency: Optional[str]     # 只有有買點的卡片才有
+    holding: object = None       # portfolio.Holding（只有持股卡片）
+    stop: object = None          # portfolio.StopInfo
+    is_holding: bool = False
+
+    @property
+    def alert(self) -> bool:
+        """持股警示：收盤低於警戒價，或狀態偏空"""
+        if not self.is_holding:
+            return False
+        below = self.stop is not None and self.stop.price is not None and self.signal.close < self.stop.price
+        return below or self.signal.stance == "bearish"
 
 
 @dataclass
@@ -46,6 +57,7 @@ class DailyReport:
     max_daily: int = 15
     warnings: list = field(default_factory=list)
     backtest_headline: Optional[str] = None
+    holdings_note: Optional[str] = None
 
 
 # ---------------------------------------------------------------- 提醒
@@ -97,20 +109,29 @@ def frequency_text(stock_id: str, backtest, min_samples: int, horizon: int = 20)
 
 def build_daily_report(signals: list, regime=None, backtest=None, names: Optional[dict] = None,
                        use_llm: bool = True, holdings=(), max_daily: Optional[int] = None,
-                       min_samples: Optional[int] = None) -> DailyReport:
+                       min_samples: Optional[int] = None, stops: Optional[dict] = None,
+                       holdings_note: Optional[str] = None) -> DailyReport:
     from stock_agents.backtest.signal_backtest import backtest_config
     from stock_agents.universe import select_daily, universe_config
 
     names = names or {}
     n_max = universe_config()["max_daily"] if max_daily is None else max_daily
     ms = int(backtest_config()["min_samples"] if min_samples is None else min_samples)
-    selection = select_daily(signals, holdings=holdings, max_daily=n_max)
-    shown = selection.holdings + selection.featured + selection.others
-    exp = explain(shown, names, use_llm=use_llm)
+    held = {h if isinstance(h, str) else h.stock_id: (None if isinstance(h, str) else h) for h in holdings}
+    stops = stops or {}
+    selection = select_daily(signals, holdings=held.keys(), max_daily=n_max)
+    # 持股不送進 LLM：持股的理由用程式模板
+    exp = explain(selection.featured + selection.others, names, use_llm=use_llm)
+    for s in selection.holdings:
+        exp.texts[s.stock_id] = template_reason(s)
+        exp.sources[s.stock_id] = "template"
 
     def card(sig, with_freq=False):
-        return StockCard(sig, names.get(sig.stock_id, ""), exp.texts[sig.stock_id], exp.sources[sig.stock_id],
-                         frequency_text(sig.stock_id, backtest, ms) if with_freq else None)
+        h = held.get(sig.stock_id)
+        name = names.get(sig.stock_id, "") or (h.name if h is not None else "")
+        return StockCard(sig, name, exp.texts[sig.stock_id], exp.sources[sig.stock_id],
+                         frequency_text(sig.stock_id, backtest, ms) if with_freq else None,
+                         holding=h, stop=stops.get(sig.stock_id), is_holding=sig.stock_id in held)
 
     as_of = max((s.date for s in signals), default="")
     valid = max((s.valid_until for s in signals if s.valid_until), default=None)
@@ -129,6 +150,7 @@ def build_daily_report(signals: list, regime=None, backtest=None, names: Optiona
         max_daily=n_max,
         warnings=build_warnings(backtest, regime, exp, len(selection.featured)),
         backtest_headline=backtest.headline if backtest is not None else None,
+        holdings_note=holdings_note,
     )
 
 
@@ -136,6 +158,28 @@ def build_daily_report(signals: list, regime=None, backtest=None, names: Optiona
 
 def _zone(z) -> str:
     return f"{z[0]:g}–{z[1]:g}" if z else "—"
+
+
+def holding_lines(c: StockCard, show_details: bool = True) -> list[str]:
+    s = c.signal
+    title = f"{s.stock_id} {c.name}".strip()
+    lines = [f"{title}｜{s.date} 收盤 {s.close:g}｜{s.stance_label}"]
+    h = c.holding
+    if show_details and h is not None:
+        cost = f"，成本 {h.cost:g}" if h.cost is not None else ""
+        lines.append(f"・持有 {h.shares:,} 股{cost}")
+    stop = c.stop
+    if stop is None or stop.price is None:
+        lines.append("・未設定停損（可在 config.yaml 的 portfolio.stops 設定你的警戒價）")
+    elif s.close < stop.price:
+        lines.append(f"・🔔 收盤 {s.close:g} 低於{stop.label}（{s.date} 資料）")
+    else:
+        lines.append(f"・{stop.label}")
+    if c.alert:
+        lines.append("・明天不一定能按這個價位賣出，是否出場由你決定")
+    lines.append(f"・參考賣出區間：{_zone(s.sell_zone)}")
+    lines.append(f"・理由：{c.reason}")
+    return lines
 
 
 def card_lines(c: StockCard) -> list[str]:
@@ -157,16 +201,20 @@ def card_lines(c: StockCard) -> list[str]:
     return lines
 
 
-def format_report_text(rep: DailyReport) -> str:
+def format_report_text(rep: DailyReport, show_holding_details: bool = True) -> str:
     lines = [f"📈 StockCouncil 每日訊號（{rep.as_of} 盤後，供 {rep.valid_for or '下一個交易日'} 參考）",
              rep.market_line]
     if rep.backtest_headline:
         lines.append(f"回測：{rep.backtest_headline}")
     lines += [f"⚠️ {w}" for w in rep.warnings]
+    if rep.holdings_note:
+        lines.append(f"（{rep.holdings_note}）")
     if rep.holdings:
         lines += ["", "【你手上的股票】"]
+        if not show_holding_details:
+            lines.append("  （股數與成本只在終端機或網頁顯示，不寫進日誌）")
         for c in rep.holdings:
-            lines += ["  " + x for x in card_lines(c)]
+            lines += ["  " + x for x in holding_lines(c, show_holding_details)] + [""]
     lines += ["", "【有參考買點】"]
     if rep.featured:
         for c in rep.featured:
@@ -188,7 +236,7 @@ def format_telegram(rep: DailyReport) -> str:
     lines = [f"📈 StockCouncil {rep.as_of} 盤後訊號（供 {rep.valid_for or '下一個交易日'}）", rep.market_line]
     lines += [f"⚠️ {w}" for w in rep.warnings]
     if rep.holdings:
-        flagged = [c.signal.stock_id for c in rep.holdings if c.signal.stance == "bearish"]
+        flagged = [c.signal.stock_id for c in rep.holdings if c.alert]
         if flagged:
             lines.append(f"🔔 持股警示：{', '.join(flagged)}（明細請看本機報告）")
     if rep.featured:

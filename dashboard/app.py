@@ -335,7 +335,9 @@ with st.sidebar:
 
 def render_daily_report() -> None:
     """和 CLI、Telegram 用同一份 DailyReport；提醒一律來自 rep.warnings"""
-    from stock_agents.report.daily import DISCLAIMER, GLOSSARY, build_daily_report, card_lines, collect_signals
+    from stock_agents.portfolio import load_holdings, update_stops
+    from stock_agents.report.daily import (DISCLAIMER, GLOSSARY, build_daily_report, card_lines, collect_signals,
+                                           holding_lines)
     from stock_agents.universe import members
 
     st.markdown("### 📈 每日訊號報告")
@@ -343,20 +345,25 @@ def render_daily_report() -> None:
     if not st.button("產生今日報告", type="primary"):
         st.info("按「產生今日報告」。資料請先用 python main.py fetch --all 更新")
         return
-    ids = [m.stock_id for m in members()]
+    holdings, holdings_note = load_holdings()
+    held = [h.stock_id for h in holdings]
+    universe_ids = [m.stock_id for m in members()]
+    ids = list(dict.fromkeys(universe_ids + held))
     with st.spinner("計算訊號與回測中..."):
         signals, regime, missing = collect_signals(ids)
+        stops = update_stops(holdings, {s.stock_id: s for s in signals}) if holdings else {}
         if not signals:
             st.error("沒有任何股票有資料，請先執行 python main.py fetch --all")
             return
         try:
             from stock_agents.backtest.signal_backtest import backtest_from_db
 
-            backtest, _ = backtest_from_db(ids, None)
+            backtest, _ = backtest_from_db(universe_ids, None)
         except Exception as e:
             st.caption(f"回測沒有成功：{e}")
             backtest = None
-        rep = build_daily_report(signals, regime=regime, backtest=backtest, use_llm=use_llm)
+        rep = build_daily_report(signals, regime=regime, backtest=backtest, use_llm=use_llm,
+                                 holdings=holdings, stops=stops, holdings_note=holdings_note)
 
     st.caption(f"{rep.as_of} 盤後，供 {rep.valid_for or '下一個交易日'} 參考｜{rep.market_line}")
     if rep.backtest_headline:
@@ -365,10 +372,12 @@ def render_daily_report() -> None:
         st.warning(w)
     if missing:
         st.caption("沒有資料：" + "、".join(missing))
+    if rep.holdings_note:
+        st.caption(rep.holdings_note)
     if rep.holdings:
         st.markdown("#### 你手上的股票")
         for c in rep.holdings:
-            st.text("\n".join(card_lines(c)))
+            st.text("\n".join(holding_lines(c)))
     st.markdown("#### 有參考買點")
     if not rep.featured:
         st.write("今天沒有")
