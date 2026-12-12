@@ -28,3 +28,16 @@ risk:
   total_capital: 1000000     # 總資金（TWD）
   risk_per_trade: 0.02       # 單筆風險 = 總資金 2%
   max_position_pct: 0.20     # 單一持股上限 20%
+
+# 訊號引擎（每日偏多／中性／偏空 + 參考價位；純程式計算，不靠 LLM）
+signals:
+  bullish_score: 3          # 總分 ≥ 此值為偏多
+  bearish_score: -3         # 總分 ≤ 此值為偏空
+  buy_band_atr: 0.5         # 參考買進區間：支撐 ± 0.5 個 ATR
+  stop_buffer_atr: 1.0      # 停損：買進區間下緣再往下 1 個 ATR
+  target_atr: 2.0           # 參考賣出區間：至少高於買進區間上緣 2 個 ATR
+  sell_band_atr: 0.5        # 賣出區間寬度
+  min_reward_risk: 1.5      # 報酬風險比不足就不給買進區間
+  slope_days: 5             # 20 日線方向：與 5 天前比較
+  long_slope_days: 20       # 60 日線方向：與 20 天前比較
+  chips_days: 5             # 法人買賣超看近 5 個交易日
