@@ -7,3 +7,7 @@ data/*.db
 .venv/
 venv/
 .pytest_cache/
+
+# 持股匯出檔只留在本機（計畫 §4.3）
+portfolio/*
+!portfolio/README.md

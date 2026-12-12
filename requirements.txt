@@ -6,3 +6,4 @@ python-dotenv>=1.0
 PyYAML>=6.0
 streamlit>=1.30
 plotly>=5.20
+openpyxl>=3.1          # 讀 Excel 持股匯出檔
