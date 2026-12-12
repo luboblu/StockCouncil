@@ -109,6 +109,17 @@ schtasks /Create /TN "StockCouncil-Paper" /SC WEEKLY /D MON,TUE,WED,THU,FRI /ST 
 - [x] Phase 5：模擬交易（虛擬帳戶）+ Telegram 推播 + Streamlit 儀表板 + 每日排程
 - [ ] Phase 6：Shioaji 真實下單（保留人工確認）
 
+## 測試
+
+測試全部用離線假資料，不需要網路、FinMind token 或 API 金鑰：
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+每次開 PR 時 GitHub Actions 會自動跑同一套測試（`.github/workflows/ci.yml`）。
+
 ## 免責聲明
 
 本系統為個人研究用途，LLM 不是預測機器，不保證獲利。實際投資盈虧自負。
