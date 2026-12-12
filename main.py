@@ -34,6 +34,11 @@ def cmd_fetch(stock_ids: list[str]) -> None:
         counts = pipeline.sync_stock(sid)
         for table, n in counts.items():
             print(f"  {table}: {n} 筆")
+    print("[fetch] 加權指數（大盤濾網用）抓取中...")
+    try:
+        print(f"  market_index: {pipeline.sync_market()} 筆")
+    except Exception as e:  # 大盤抓不到不影響個股資料
+        print(f"  ! 加權指數抓取失敗，略過：{e}")
     print("完成。")
 
 
@@ -207,14 +212,24 @@ def cmd_signal(stock_ids: list[str]) -> None:
         except Exception:  # 還沒抓過資料時資料表不存在
             return pd.DataFrame()
 
+    market = load("market_index", "TAIEX")
+    today = pd.Timestamp.now(tz="Asia/Taipei").tz_localize(None).normalize()
+    if not market.empty:
+        from stock_agents.signals import market_regime
+
+        regime = market_regime(market, today)
+        print(f"大盤：{regime.label}（{regime.reason}）\n")
+    else:
+        print("大盤：沒有資料，未套用大盤濾網（執行 fetch 會一起抓）\n")
+
     for sid in stock_ids:
         price = load("daily_price", sid)
         if price.empty:
             print(f"{sid}：資料庫沒有資料，請先執行 python main.py fetch {sid}\n")
             continue
         chips = load("institutional_investors", sid)
-        today = pd.Timestamp.now(tz="Asia/Taipei").tz_localize(None).normalize()
-        sig = compute_signal(sid, compute_indicators(price), chips_df=chips, today=today)
+        sig = compute_signal(sid, compute_indicators(price), chips_df=chips, today=today,
+                             market_df=market if not market.empty else None)
         print(format_signal_text(sig))
         print()
     print("⚠️ 僅供參考，不是投資建議；系統不會幫你下單。")

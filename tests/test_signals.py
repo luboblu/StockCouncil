@@ -205,7 +205,8 @@ def test_signal_command_reads_db(temp_db, random_walk_price, capsys, monkeypatch
     monkeypatch.setattr(sys, "argv", ["main.py", "signal", "9999"])
     main.main()
     out = capsys.readouterr().out
-    assert out.startswith("9999｜")
+    assert out.startswith("大盤：沒有資料")
+    assert "\n9999｜" in out
     assert "僅供參考" in out
 
     monkeypatch.setattr(sys, "argv", ["main.py", "signal", "1234"])
