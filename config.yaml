@@ -13,6 +13,16 @@ data:
   history_years: 2          # 抓幾年歷史日K
   db_path: "data/stock.db"  # SQLite 位置
 
+# LLM 後端
+#   claude_cli：用本機 Claude Code 的訂閱登入（Pro/Max），不需 API 金鑰（預設）
+#               先安裝 Claude Code 並執行一次 `claude` 登入
+#   api：用 Anthropic API（需在 .env 填 ANTHROPIC_API_KEY，按用量計費）
+llm:
+  backend: claude_cli
+  cli_path: claude          # claude 執行檔路徑
+  cli_model: null           # 例如 sonnet；null 表示沿用下方各角色的模型
+  timeout_seconds: 180
+
 # LLM 模型分工（計畫書：Sonnet 做分析、Haiku 做新聞情緒）
 models:
   analyst: "claude-sonnet-5"      # 技術/基本/籌碼分析師
