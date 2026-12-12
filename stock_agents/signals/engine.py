@@ -90,6 +90,7 @@ class Signal:
     buy_zone: Optional[tuple[float, float]] = None
     sell_zone: Optional[tuple[float, float]] = None
     stop_loss: Optional[float] = None
+    avg_volume_lots: Optional[float] = None      # 近 20 日平均成交（張）
     reward_risk: Optional[float] = None          # 以買進上緣、扣成本後計算
     valid_until: Optional[str] = None            # 訊號只對這個交易日有效
     no_buy_reasons: list[str] = field(default_factory=list)
@@ -117,8 +118,10 @@ def signal_config() -> dict:
 
 # ---------------------------------------------------------------- 價格跳動單位
 
-def tick_size(price: float) -> float:
-    """台股上市櫃股票升降單位"""
+def tick_size(price: float, etf: bool = False) -> float:
+    """台股升降單位；ETF（含受益憑證）50 元以下 0.01、以上 0.05"""
+    if etf:
+        return 0.01 if price < 50 else 0.05
     if price < 10:
         return 0.01
     if price < 50:
@@ -132,9 +135,9 @@ def tick_size(price: float) -> float:
     return 5.0
 
 
-def round_to_tick(price: float, mode: str = "nearest") -> float:
+def round_to_tick(price: float, mode: str = "nearest", etf: bool = False) -> float:
     """把價格對齊到台股可掛單的價位；mode = nearest / down / up"""
-    tick = tick_size(price)
+    tick = tick_size(price, etf)
     steps = price / tick
     if mode == "down":
         n = math.floor(steps + 1e-9)
@@ -176,11 +179,13 @@ def compute_signal(
     cfg: Optional[dict] = None,
     today: Optional[str | pd.Timestamp] = None,
     market_df: Optional[pd.DataFrame] = None,
+    etf: bool = False,
 ) -> Signal:
     """依最後一天（含）以前的資料產出訊號
 
     ind_df：compute_indicators 的輸出（需含 ma20、ma60、macd_hist、atr14、vol_ma20）。
     today：產報當天（用來判斷資料是否過期）；None 表示不檢查（回測用）。
+    etf：是否為 ETF（升降單位不同）。
     market_df：加權指數（date、close）；給了且 signals.market_filter.enabled 為真時套用大盤濾網。
     """
     c = signal_config() if cfg is None else {**DEFAULTS, **cfg}
@@ -203,6 +208,11 @@ def compute_signal(
     ma20_past = float(df["ma20"].iloc[-1 - int(c["slope_days"])])
     ma60_past = float(df["ma60"].iloc[-1 - int(c["long_slope_days"])])
     sig.atr = round(atr, 2)
+    if not pd.isna(last.get("vol_ma20")):
+        sig.avg_volume_lots = round(float(last["vol_ma20"]) / 1000, 1)
+
+    def tick(price: float, mode: str = "nearest") -> float:
+        return round_to_tick(price, mode, etf)
 
     # ---- 打分 ----
     rules = [
@@ -238,7 +248,7 @@ def compute_signal(
 
     # ---- 價位 ----
     support = ma20 if close >= ma20 else float(df["min"].tail(20).min())
-    sig.support = round_to_tick(support)
+    sig.support = tick(support)
     band = c["buy_band_atr"] * atr
     buy_low = support - band
     buy_high = min(support + band, close)
@@ -246,8 +256,8 @@ def compute_signal(
     sell_low = max(float(df["max"].tail(20).max()), buy_high + c["target_atr"] * atr)
     sell_high = sell_low + c["sell_band_atr"] * atr
 
-    sig.stop_loss = round_to_tick(stop, "down") if stop > 0 else None
-    sig.sell_zone = (round_to_tick(sell_low, "up"), round_to_tick(sell_high, "up"))
+    sig.stop_loss = tick(stop, "down") if stop > 0 else None
+    sig.sell_zone = (tick(sell_low, "up"), tick(sell_high, "up"))
 
     # ---- 有沒有可執行的買點 ----
     reasons = sig.no_buy_reasons
@@ -265,8 +275,8 @@ def compute_signal(
         avg = 0 if vol_ma20 is None or pd.isna(vol_ma20) else float(vol_ma20) / 1000
         reasons.append(f"近 20 日平均成交 {avg:,.0f} 張，低於 {c['min_avg_volume_lots']:,} 張，太冷門不好買賣")
 
-    lo = round_to_tick(buy_low, "up") if buy_low > 0 else None
-    hi = round_to_tick(buy_high, "down")
+    lo = tick(buy_low, "up") if buy_low > 0 else None
+    hi = tick(buy_high, "down")
     if lo is None or lo > hi:
         reasons.append("找不到合理的拉回買點（支撐離收盤太近或太遠）")
     elif sig.stop_loss is None or not (sig.stop_loss < lo <= hi < sig.sell_zone[0]):

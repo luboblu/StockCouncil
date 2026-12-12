@@ -205,6 +205,7 @@ def cmd_signal(stock_ids: list[str]) -> None:
     import pandas as pd
 
     from stock_agents.signals import compute_signal, format_signal_text
+    from stock_agents.universe import is_etf, select_daily, universe_config
 
     def load(table: str, sid: str):
         try:
@@ -222,6 +223,7 @@ def cmd_signal(stock_ids: list[str]) -> None:
     else:
         print("大盤：沒有資料，未套用大盤濾網（執行 fetch 會一起抓）\n")
 
+    signals = []
     for sid in stock_ids:
         price = load("daily_price", sid)
         if price.empty:
@@ -229,14 +231,31 @@ def cmd_signal(stock_ids: list[str]) -> None:
             continue
         chips = load("institutional_investors", sid)
         sig = compute_signal(sid, compute_indicators(price), chips_df=chips, today=today,
-                             market_df=market if not market.empty else None)
-        print(format_signal_text(sig))
-        print()
+                             market_df=market if not market.empty else None, etf=is_etf(sid))
+        signals.append(sig)
+
+    selection = select_daily(signals)
+    if selection.featured:
+        print("【有參考買點】")
+        for sig in selection.featured:
+            print(format_signal_text(sig))
+            print()
+    if selection.dropped_for_cap:
+        print(f"（另有 {selection.dropped_for_cap} 檔有買點，超過每日 {universe_config()['max_daily']} 檔上限，列在下方觀望）\n")
+    if selection.others:
+        print("【觀望】")
+        for sig in selection.others:
+            print(format_signal_text(sig))
+            print()
     print("⚠️ 僅供參考，不是投資建議；系統不會幫你下單。")
 
 
 def resolve_targets(args) -> list[str]:
     if args.all:
+        if args.command in ("fetch", "signal"):
+            from stock_agents.universe import members
+
+            return [m.stock_id for m in members()]   # 選股範圍 + watchlist
         return [str(s) for s in CONFIG["watchlist"]]
     if not args.stock_id:
         print("請指定股票代號或 --all")
@@ -250,14 +269,14 @@ def main() -> None:
 
     p_fetch = sub.add_parser("fetch", help="抓取股票資料")
     p_fetch.add_argument("stock_id", nargs="?", help="股票代號，如 2330")
-    p_fetch.add_argument("--all", action="store_true", help="抓 watchlist 全部")
+    p_fetch.add_argument("--all", action="store_true", help="抓選股範圍與 watchlist 全部")
 
     p_pkg = sub.add_parser("package", help="顯示分析資料包")
     p_pkg.add_argument("stock_id", help="股票代號")
 
     p_sig = sub.add_parser("signal", help="每日訊號（純程式，免 LLM）")
     p_sig.add_argument("stock_id", nargs="?", help="股票代號")
-    p_sig.add_argument("--all", action="store_true", help="watchlist 全部")
+    p_sig.add_argument("--all", action="store_true", help="選股範圍全部")
 
     p_ana = sub.add_parser("analyze", help="技術面分析")
     p_ana.add_argument("stock_id", nargs="?", help="股票代號")
