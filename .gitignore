@@ -11,3 +11,6 @@ venv/
 # 持股匯出檔只留在本機（計畫 §4.3）
 portfolio/*
 !portfolio/README.md
+
+# 選股範圍的個人設定（設定介面存的）
+data/universe_settings.json

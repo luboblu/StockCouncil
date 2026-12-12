@@ -144,15 +144,20 @@ schtasks /Create /TN "StockCouncil-Report" /SC WEEKLY /D MON,TUE,WED,THU,FRI /ST
 
 ## 6. 選擇要看哪些股票
 
-在 `config.yaml` 的 `universe` 區塊：
+預設看「大型權值股」和「大盤型 ETF」（例如 0050）。要改有兩種方式，存的是同一份個人設定（`data/universe_settings.json`，不會上傳）：
 
-- `groups`：要用哪幾組，預設是大型股（`large_cap`）和大盤 ETF（`etf`）
-- `custom`：加上你自己想追蹤的代號
-- `max_daily`：每天最多列出幾檔有買點的股票（預設 15）
+- **網頁**：`streamlit run dashboard/app.py`，左側選「設定」，勾選組別、填自選代號、調每天最多列幾檔、決定要不要用 AI 寫理由，按「儲存」
+- **命令列**：
+  ```
+  python main.py universe                          # 看目前設定
+  python main.py universe --add 2603,00878         # 加自選股
+  python main.py universe --remove 2603            # 移除自選股
+  python main.py universe --groups large_cap,etf   # 只看大型股和 ETF
+  python main.py universe --max-daily 10           # 每天最多列 10 檔有買點的
+  python main.py universe --llm off                # 不用 AI 寫理由（改用程式模板）
+  ```
 
-新手建議先從大型股和 0050 這類 ETF 開始：成交量大、比較不會被少數人炒作。
-
----
+新手建議先從大型股和 0050 這類 ETF 開始：成交量大，比較不會被少數人炒作。改了範圍之後，記得先跑一次 `python main.py fetch --all` 抓新股票的資料。
 
 ## 7. 加入你手上的股票（可選）
 
