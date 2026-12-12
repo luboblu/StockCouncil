@@ -8,15 +8,18 @@
 # 1. 安裝依賴
 pip install -r requirements.txt
 
-# 2. 設定金鑰
+# 2. 設定 LLM 與金鑰
+# 預設用本機 Claude Code 的訂閱（Pro/Max），不需 API 金鑰：
+#   安裝 Claude Code 後執行一次 `claude` 登入即可
+# 想改用 Anthropic API：把 config.yaml 的 llm.backend 改成 api，並在 .env 填 ANTHROPIC_API_KEY
 copy .env.example .env
-# 編輯 .env，填入 ANTHROPIC_API_KEY（FINMIND_TOKEN 可選，免費申請可提高速率上限）
+# FINMIND_TOKEN 可選，免費申請可提高速率上限
 
 # 3. 抓資料（Phase 1 驗收）
 python main.py fetch 2330        # 台積電 2 年日K + 財報 + 籌碼 → SQLite
 python main.py package 2330      # 檢視完整分析資料包（指標已算好）
 
-# 4. 技術面分析（Phase 2 驗收，需 API key）
+# 4. 技術面分析（Phase 2 驗收，需 Claude 訂閱登入或 API key）
 python main.py analyze 2330
 python main.py analyze --all     # 分析 config.yaml watchlist 的 5 檔股票
 

@@ -1,23 +1,17 @@
-"""Agent 共用基底：呼叫 Claude 產出結構化輸出 + 記錄到 DB"""
+"""Agent 共用基底：呼叫 LLM 產出結構化輸出 + 記錄到 DB
+
+LLM 後端（本機 Claude Code CLI 或 Anthropic API）由 stock_agents.llm 決定。
+"""
 from __future__ import annotations
 
 from typing import Type, TypeVar
 
-import anthropic
 from pydantic import BaseModel
 
+from stock_agents import llm
 from stock_agents.db import database
 
 T = TypeVar("T", bound=BaseModel)
-
-_client: anthropic.Anthropic | None = None
-
-
-def get_client() -> anthropic.Anthropic:
-    global _client
-    if _client is None:
-        _client = anthropic.Anthropic()
-    return _client
 
 
 def run_agent(
@@ -30,19 +24,22 @@ def run_agent(
     stock_id: str,
     max_tokens: int = 4096,
 ) -> T:
-    """呼叫 LLM 產出符合 schema 的結構化報告，並寫入 agent_reports 表"""
-    response = get_client().messages.parse(
+    """呼叫 LLM 產出符合 schema 的結構化報告，並寫入 agent_reports 表
+
+    失敗時丟 llm.LLMError。
+    """
+    backend = llm.get_backend()
+    report: T = backend.parse(
         model=model,
-        max_tokens=max_tokens,
         system=system,
-        messages=[{"role": "user", "content": user_content}],
-        output_format=schema,
+        user_content=user_content,
+        schema=schema,
+        max_tokens=max_tokens,
     )
-    report: T = response.parsed_output
     database.save_agent_report(
         stock_id=stock_id,
         agent=agent_name,
-        model=model,
+        model=f"{backend.name}:{backend.effective_model(model)}",
         report=report.model_dump(),
     )
     return report
