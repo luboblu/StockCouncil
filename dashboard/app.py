@@ -313,7 +313,7 @@ WATCHLIST = [str(s) for s in CONFIG["watchlist"]]
 with st.sidebar:
     st.markdown("## 📊 StockCouncil")
     st.caption("多 Agent 台股分析")
-    page = st.radio("頁面", ["每日訊號報告", "個股分析"], horizontal=True)
+    page = st.radio("頁面", ["每日訊號報告", "個股分析", "設定"], horizontal=True)
     st.divider()
 
     def _apply_pill():
@@ -341,7 +341,9 @@ def render_daily_report() -> None:
     from stock_agents.universe import members
 
     st.markdown("### 📈 每日訊號報告")
-    use_llm = st.checkbox("用 AI 寫白話理由（一天一次；失敗會自動改用程式模板）", value=False)
+    from stock_agents.universe import report_uses_llm
+
+    use_llm = st.checkbox("用 AI 寫白話理由（一天一次；失敗會自動改用程式模板）", value=report_uses_llm())
     if not st.button("產生今日報告", type="primary"):
         st.info("按「產生今日報告」。資料請先用 python main.py fetch --all 更新")
         return
@@ -393,8 +395,39 @@ def render_daily_report() -> None:
     st.caption(DISCLAIMER)
 
 
+def render_settings() -> None:
+    """選股範圍設定：和 python main.py universe 存同一個個人設定檔"""
+    from stock_agents import universe
+
+    st.markdown("### ⚙️ 選股範圍設定")
+    cfg = universe.universe_config()
+    groups = universe.known_groups()
+    picked = st.multiselect("要看哪幾組", groups, default=[g for g in cfg["groups"] if g in groups],
+                            format_func=lambda g: f"{universe.GROUP_LABELS.get(g, g)}（{len(cfg.get(g) or [])} 檔）")
+    custom = st.text_input("自選代號（逗號分隔）", value=", ".join(cfg.get("custom") or []),
+                           placeholder="例如 2603, 00878")
+    max_daily = st.slider("每天最多列出幾檔有買點的股票", *universe.MAX_DAILY_RANGE, int(cfg["max_daily"]))
+    use_llm = st.checkbox("每日報告用 AI 寫白話理由（一天一次，用你的 Claude 訂閱）", value=universe.report_uses_llm())
+    if st.button("儲存", type="primary"):
+        try:
+            universe.save_settings({
+                "groups": picked,
+                "custom": [c for c in custom.replace("，", ",").split(",") if c.strip()],
+                "max_daily": max_daily,
+                "use_llm": use_llm,
+            })
+            st.success("已儲存，下次產生報告就會用新的設定")
+        except ValueError as e:
+            st.error(str(e))
+    st.text(universe.describe())
+    st.caption("新手建議先用大型權值股和大盤型 ETF：成交量大，比較不會被少數人炒作。")
+
+
 if page == "每日訊號報告":
     render_daily_report()
+    st.stop()
+if page == "設定":
+    render_settings()
     st.stop()
 
 

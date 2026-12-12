@@ -29,6 +29,14 @@ import pandas as pd
 from stock_agents.config import CONFIG, PROJECT_ROOT
 
 DEFAULT_GROUPS = ["large_cap", "etf"]
+GROUP_LABELS = {
+    "large_cap": "大型權值股",
+    "etf": "大盤型 ETF",
+    "mid_cap": "中型股",
+    "custom": "自選",
+}
+SETTINGS_FILE = "data/universe_settings.json"   # 設定介面（C3）存的個人設定，不上傳
+MAX_DAILY_RANGE = (1, 50)
 
 
 @dataclass
@@ -39,9 +47,99 @@ class UniverseMember:
 
 
 def universe_config() -> dict:
+    """config.yaml 的 universe，再套上設定介面存的個人設定（groups、custom、max_daily）"""
     cfg = {"groups": list(DEFAULT_GROUPS), "max_daily": 15, "membership_file": None}
     cfg.update(CONFIG.get("universe") or {})
+    user = load_settings()
+    for key in ("groups", "custom", "max_daily"):
+        if key in user:
+            cfg[key] = user[key]
     return cfg
+
+
+# ---------------------------------------------------------------- 設定介面（C3）
+
+def settings_path() -> Path:
+    p = Path((CONFIG.get("universe") or {}).get("settings_file") or SETTINGS_FILE)
+    return p if p.is_absolute() else PROJECT_ROOT / p
+
+
+def load_settings() -> dict:
+    import json
+
+    p = settings_path()
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:  # 檔案壞掉就當沒有個人設定
+        return {}
+
+
+def known_groups() -> list[str]:
+    base = CONFIG.get("universe") or {}
+    found = [g for g in GROUP_LABELS if g in base or g == "custom"]
+    return found + [g for g in base if isinstance(base.get(g), list) and g not in found and g != "groups"]
+
+
+def validate_settings(data: dict) -> dict:
+    """檢查並整理設定；不合法丟 ValueError（訊息給新手看）"""
+    import re
+
+    out = {}
+    if "groups" in data:
+        groups = [str(g) for g in data["groups"]]
+        unknown = [g for g in groups if g not in known_groups()]
+        if unknown:
+            raise ValueError(f"不認得的組別：{', '.join(unknown)}；可選 {', '.join(known_groups())}")
+        out["groups"] = list(dict.fromkeys(groups))
+    if "custom" in data:
+        codes = [str(c).strip().upper() for c in data["custom"] if str(c).strip()]
+        bad = [c for c in codes if not re.fullmatch(r"\d{4,6}[A-Z]?", c)]
+        if bad:
+            raise ValueError(f"股票代號格式不對：{', '.join(bad)}（例如 2330、0050、00878）")
+        out["custom"] = list(dict.fromkeys(codes))
+    if "max_daily" in data:
+        n = int(data["max_daily"])
+        lo, hi = MAX_DAILY_RANGE
+        if not lo <= n <= hi:
+            raise ValueError(f"每天最多列出的檔數要在 {lo}～{hi} 之間")
+        out["max_daily"] = n
+    if "use_llm" in data:
+        out["use_llm"] = bool(data["use_llm"])
+    return out
+
+
+def save_settings(changes: dict) -> dict:
+    """合併進現有個人設定並存檔，回傳存好的設定"""
+    import json
+
+    merged = {**load_settings(), **validate_settings(changes)}
+    if merged.get("custom") and "custom" not in merged.get("groups", universe_config()["groups"]):
+        merged["groups"] = list(merged.get("groups", universe_config()["groups"])) + ["custom"]
+    p = settings_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+    return merged
+
+
+def report_uses_llm() -> bool:
+    """每日報告要不要呼叫 AI 寫白話理由（設定介面可關掉）；預設要"""
+    return bool(load_settings().get("use_llm", True))
+
+
+def describe(cfg: Optional[dict] = None) -> str:
+    c = universe_config() if cfg is None else cfg
+    lines = ["目前的選股範圍："]
+    for g in known_groups():
+        mark = "☑" if g in (c.get("groups") or []) else "☐"
+        codes = c.get(g) or []
+        lines.append(f"  {mark} {GROUP_LABELS.get(g, g)}（{g}）：{', '.join(map(str, codes)) or '（空）'}")
+    lines.append(f"  每天最多列出 {c['max_daily']} 檔有買點的股票（持股另外列，不算在內）")
+    lines.append(f"  每日報告用 AI 寫白話理由：{'是' if report_uses_llm() else '否（用程式模板）'}")
+    lines.append(f"  合計 {len(members(cfg=c))} 檔（含 watchlist）")
+    return "\n".join(lines)
 
 
 def members(extra: Iterable[str] = (), cfg: Optional[dict] = None) -> list[UniverseMember]:

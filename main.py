@@ -7,6 +7,7 @@
   python main.py signal 2330         每日訊號：偏多/中性/偏空與參考價位（純程式，免 LLM）
   python main.py signal --all        watchlist 全部股票的訊號
   python main.py backtest-signals    訊號回測：樣本內外分開，和 0050 含息比較（純程式，免 LLM）
+  python main.py universe            顯示或修改選股範圍（--groups / --add / --remove / --max-daily / --llm）
   python main.py portfolio           檢查持股匯出檔（portfolio/ 資料夾）讀得對不對
   python main.py report [--send]     每日訊號報告：訊號 + 回測提醒 + 白話理由（AI 一天一次，失敗退回模板）
   python main.py analyze 2330        技術面分析師 Agent 分析（需 Claude Code 登入或 API key）
@@ -226,6 +227,33 @@ def cmd_portfolio() -> None:
         print(f"  {h.stock_id} {h.name}".rstrip() + f"：{h.shares:,} 股{cost}")
 
 
+def cmd_universe(args) -> None:
+    """顯示或修改選股範圍（存成個人設定檔，不動 config.yaml）"""
+    from stock_agents import universe
+
+    changes = {}
+    current = universe.universe_config()
+    if args.groups is not None:
+        changes["groups"] = [g.strip() for g in args.groups.split(",") if g.strip()]
+    if args.add or args.remove:
+        custom = list(current.get("custom") or [])
+        custom += [c.strip() for c in (args.add or "").split(",") if c.strip()]
+        drop = {c.strip() for c in (args.remove or "").split(",") if c.strip()}
+        changes["custom"] = [c for c in custom if c not in drop]
+    if args.max_daily is not None:
+        changes["max_daily"] = args.max_daily
+    if args.llm is not None:
+        changes["use_llm"] = args.llm == "on"
+    if changes:
+        try:
+            universe.save_settings(changes)
+        except ValueError as e:
+            print(f"沒有儲存：{e}")
+            sys.exit(1)
+        print(f"已儲存到 {universe.settings_path().name}\n")
+    print(universe.describe())
+
+
 def cmd_paper_run(stock_ids: list[str]) -> None:
     _require_credentials()
     from stock_agents.execution import paper_trading
@@ -368,6 +396,13 @@ def main() -> None:
 
     sub.add_parser("portfolio", help="檢查持股匯出檔（portfolio/ 資料夾）讀得對不對")
 
+    p_uni = sub.add_parser("universe", help="顯示或修改選股範圍、每日檔數上限、要不要用 AI 寫理由")
+    p_uni.add_argument("--groups", help="要用的組別，逗號分隔，例如 large_cap,etf,custom")
+    p_uni.add_argument("--add", help="加入自選代號，逗號分隔，例如 2603,00878")
+    p_uni.add_argument("--remove", help="移除自選代號，逗號分隔")
+    p_uni.add_argument("--max-daily", type=int, help="每天最多列出幾檔有買點的股票（1～50）")
+    p_uni.add_argument("--llm", choices=["on", "off"], help="每日報告要不要呼叫 AI 寫白話理由")
+
     p_paper = sub.add_parser("paper", help="模擬交易")
     paper_sub = p_paper.add_subparsers(dest="paper_command", required=True)
     p_pr = paper_sub.add_parser("run", help="跑一次模擬交易循環")
@@ -395,7 +430,12 @@ def main() -> None:
     elif args.command == "report":
         from stock_agents.universe import members
 
-        cmd_report([m.stock_id for m in members()], not args.no_llm, not args.no_backtest, args.send)
+        from stock_agents.universe import report_uses_llm
+
+        cmd_report([m.stock_id for m in members()], report_uses_llm() and not args.no_llm,
+                   not args.no_backtest, args.send)
+    elif args.command == "universe":
+        cmd_universe(args)
     elif args.command == "portfolio":
         cmd_portfolio()
     elif args.command == "paper":
