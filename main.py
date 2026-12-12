@@ -4,6 +4,8 @@
   python main.py fetch 2330          抓取一檔股票的完整資料到 SQLite
   python main.py fetch --all         抓取 config.yaml watchlist 全部股票
   python main.py package 2330        顯示分析資料包（Phase 1 驗收）
+  python main.py signal 2330         每日訊號：偏多/中性/偏空與參考價位（純程式，免 LLM）
+  python main.py signal --all        watchlist 全部股票的訊號
   python main.py analyze 2330        技術面分析師 Agent 分析（需 Claude Code 登入或 API key）
   python main.py analyze --all       分析 watchlist 全部股票（Phase 2 驗收）
   python main.py council 2330        完整多 Agent 決策流程（Phase 3 驗收）
@@ -192,6 +194,32 @@ def cmd_paper_status() -> None:
                   f"{t['shares']:,}股 @{t['price']:.1f} {pnl}（{t['reason']}）")
 
 
+def cmd_signal(stock_ids: list[str]) -> None:
+    from stock_agents.data.indicators import compute_indicators
+    from stock_agents.db import database
+    import pandas as pd
+
+    from stock_agents.signals import compute_signal, format_signal_text
+
+    def load(table: str, sid: str):
+        try:
+            return database.load_dataframe(table, sid)
+        except Exception:  # 還沒抓過資料時資料表不存在
+            return pd.DataFrame()
+
+    for sid in stock_ids:
+        price = load("daily_price", sid)
+        if price.empty:
+            print(f"{sid}：資料庫沒有資料，請先執行 python main.py fetch {sid}\n")
+            continue
+        chips = load("institutional_investors", sid)
+        today = pd.Timestamp.now(tz="Asia/Taipei").tz_localize(None).normalize()
+        sig = compute_signal(sid, compute_indicators(price), chips_df=chips, today=today)
+        print(format_signal_text(sig))
+        print()
+    print("⚠️ 僅供參考，不是投資建議；系統不會幫你下單。")
+
+
 def resolve_targets(args) -> list[str]:
     if args.all:
         return [str(s) for s in CONFIG["watchlist"]]
@@ -211,6 +239,10 @@ def main() -> None:
 
     p_pkg = sub.add_parser("package", help="顯示分析資料包")
     p_pkg.add_argument("stock_id", help="股票代號")
+
+    p_sig = sub.add_parser("signal", help="每日訊號（純程式，免 LLM）")
+    p_sig.add_argument("stock_id", nargs="?", help="股票代號")
+    p_sig.add_argument("--all", action="store_true", help="watchlist 全部")
 
     p_ana = sub.add_parser("analyze", help="技術面分析")
     p_ana.add_argument("stock_id", nargs="?", help="股票代號")
@@ -238,6 +270,8 @@ def main() -> None:
         cmd_fetch(resolve_targets(args))
     elif args.command == "package":
         cmd_package(args.stock_id)
+    elif args.command == "signal":
+        cmd_signal(resolve_targets(args))
     elif args.command == "analyze":
         cmd_analyze(resolve_targets(args))
     elif args.command == "council":

@@ -7,7 +7,7 @@ from stock_agents.data import indicators
 
 EXPECTED_COLS = [
     "ma5", "ma10", "ma20", "ma60", "rsi14", "k", "d",
-    "dif", "macd", "macd_hist", "vol_ma5", "vol_ma20", "vol_ratio", "bias20",
+    "dif", "macd", "macd_hist", "vol_ma5", "vol_ma20", "vol_ratio", "bias20", "atr14",
 ]
 
 
@@ -61,3 +61,12 @@ def test_latest_snapshot_shape(random_walk_price):
         assert v is None or isinstance(v, (int, float, str))
         if isinstance(v, float):
             assert not np.isnan(v)
+
+
+def test_atr_matches_true_range_on_constant_bars():
+    from tests.conftest import make_price_df
+
+    # 收盤固定 100、高低 ±1% → 真實波動每天 2，ATR 應收斂到 2
+    df = indicators.compute_indicators(make_price_df([100.0] * 60, spread=0.01))
+    assert df["atr14"].iloc[:13].isna().all()
+    assert df["atr14"].iloc[-1] == pytest.approx(2.0, abs=0.01)

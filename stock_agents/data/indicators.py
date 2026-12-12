@@ -54,6 +54,13 @@ def compute_indicators(price_df: pd.DataFrame) -> pd.DataFrame:
     df["vol_ma20"] = vol.rolling(20).mean().round(0)
     df["vol_ratio"] = (vol / df["vol_ma20"]).round(2)
 
+    # ATR(14)：平均每日真實波動（Wilder 平滑），訊號引擎用來決定區間寬度與停損緩衝
+    prev_close = close.shift(1)
+    true_range = pd.concat(
+        [high - low, (high - prev_close).abs(), (low - prev_close).abs()], axis=1
+    ).max(axis=1)
+    df["atr14"] = true_range.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean().round(3)
+
     # 乖離率（相對 20MA）
     df["bias20"] = ((close - df["ma20"]) / df["ma20"] * 100).round(2)
 
