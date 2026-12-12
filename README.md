@@ -2,6 +2,17 @@
 
 依照 [計畫書](PLAN.md) 開發的多 Agent 台股分析系統。目前完成 **Phase 1（資料管線）、Phase 2（分析師 Agent）、Phase 3（多 Agent 協作）、Phase 4（回測）、Phase 5（模擬交易）**。
 
+## 每天怎麼用（新手先看這裡）
+
+完整說明在 [新手使用手冊](docs/BEGINNER_GUIDE.md)：第一次設定、每天兩個指令、訊號卡片怎麼看、回測報告怎麼看、風險說明。
+
+```bash
+python main.py fetch --all   # 晚上更新資料
+python main.py report        # 看今天的報告：【有參考買點】決定明天要不要掛限價單
+```
+
+訊號只對下一個交易日有效；開盤高於參考買進區間不追、低於停損不買；停損價不保證能成交；「歷史頻率」不是勝率。
+
 ## 快速開始
 
 ```bash
@@ -89,6 +100,13 @@ StockCouncil/
 ```
 
 ## 每日排程（Windows 工作排程器）
+
+每天晚上自動抓資料、產生報告並推播摘要（建議；路徑換成你的專案資料夾）：
+
+```powershell
+schtasks /Create /TN "StockCouncil-Report" /SC WEEKLY /D MON,TUE,WED,THU,FRI /ST 19:00 `
+  /TR "cmd /c cd /d C:\你的路徑\StockCouncil && python main.py fetch --all && python main.py report --send >> data\report.log 2>&1"
+```
 
 盤後（FinMind 法人資料約 17:00 後齊全）自動跑模擬交易：
 
