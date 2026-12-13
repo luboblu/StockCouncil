@@ -14,13 +14,13 @@ from typing import Optional
 import pandas as pd
 
 from stock_agents.report.explain import Explanations, explain, template_reason
-from stock_agents.signals.engine import valid_text
+from stock_agents.signals.engine import ENTRY_RULE, STOP_RULE, valid_text
 
 DISCLAIMER = "⚠️ 僅供參考，不是投資建議；系統不會幫你下單。"
 
 GLOSSARY = [
     "參考買進區間：股價拉回到這個範圍才考慮買，開盤就高於上緣代表追高，不買",
-    "停損參考：事先決定「跌到這裡就認錯賣出」的價格；跌停或跳空時不一定能按這個價位賣出",
+    "停損參考：事先決定「收盤跌破這裡就認錯、隔天開盤賣出」的價格；跌停或跳空時會賣得更低",
     "參考賣出區間：漲到這裡可以考慮分批賣出、把獲利放進口袋",
     "歷史頻率：過去出現類似訊號後 20 個交易日上漲的比例，不是勝率，也不保證下次一樣",
 ]
@@ -177,7 +177,7 @@ def holding_lines(c: StockCard, show_details: bool = True) -> list[str]:
     if stop is None or stop.price is None:
         lines.append("・未設定停損（可在 config.yaml 的 portfolio.stops 設定你的警戒價）")
     elif s.close < stop.price:
-        lines.append(f"・🔔 收盤 {s.close:g} 低於{stop.label}（{s.date} 資料）")
+        lines.append(f"・🔔 收盤 {s.close:g} 低於{stop.label}（{s.date} 資料；依收盤確認的規則，隔天開盤出場）")
     else:
         lines.append(f"・{stop.label}")
     if c.alert:
@@ -193,10 +193,10 @@ def card_lines(c: StockCard) -> list[str]:
     lines = [f"{title}｜收盤 {s.close:g}｜{s.stance_label}"]
     if s.buy_zone:
         lines += [
-            f"・參考買進區間：{_zone(s.buy_zone)}（拉回才買，不追高）",
-            f"・參考賣出區間：{_zone(s.sell_zone)}",
-            f"・停損參考：{s.stop_loss:g}（收盤跌破代表判斷可能錯了；跌停或跳空時不一定能按這個價位賣出）",
-            f"・只對{valid_text(s.valid_until)}有效；開盤直接高於 {s.buy_zone[1]:g} 就不追，低於 {s.stop_loss:g} 就不買",
+            f"・參考買進區間：{_zone(s.buy_zone)}（{ENTRY_RULE}）",
+            f"・參考賣出區間：{_zone(s.sell_zone)}（盤中碰到下緣就可以賣，可先掛限價賣單）",
+            f"・停損參考：{s.stop_loss:g}（{STOP_RULE}）",
+            f"・只對{valid_text(s.valid_until)}有效；開盤不在 {_zone(s.buy_zone)} 之間就不買，沒買到就作廢",
         ]
     elif s.stance != "insufficient" and s.no_buy_reasons:
         lines.append("・不列買點：" + "；".join(s.no_buy_reasons[:2]))
@@ -250,7 +250,7 @@ def format_telegram(rep: DailyReport) -> str:
             s = c.signal
             lines.append(f"・{s.stock_id} {c.name}".rstrip()
                          + f" 買 {_zone(s.buy_zone)}／賣 {_zone(s.sell_zone)}／停損 {s.stop_loss:g}")
-        lines.append("開盤高於買進區間不追、低於停損不買；停損不保證成交")
+        lines.append("開盤在買進區間內才買；停損看收盤，跌破就隔天開盤賣，不保證成交價")
     lines.append(f"觀望 {len(rep.others)} 檔")
     lines.append(DISCLAIMER)
     return "\n".join(lines)

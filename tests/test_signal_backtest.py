@@ -69,23 +69,50 @@ def test_fill_at_open_inside_zone():
     assert t.shares == int(1_000_000 // (98 * (1 + sb.FEE_RATE)))
 
 
-def test_same_day_buy_and_stop_counts_as_stopped():
-    r = run([FLAT, (98, 101, 89, 95), FLAT, FLAT])
+def test_intraday_dip_below_stop_but_close_above_keeps_position():
+    # dots 的例子：停損 90、盤中最低 85、收盤 100 → 收盤確認制不出場（和卡片說的一樣）
+    r = run([FLAT, (98, 101, 97, 100), (100, 101, 85, 100), FLAT])
     t = r.trades[0]
-    assert t.entry_date == t.exit_date and t.exit_price == 90
-    assert "先買到再停損" in t.exit_reason
+    assert t.exit_date is None
 
 
-def test_stop_beats_target_on_same_bar():
-    r = run([FLAT, (98, 101, 97, 100), (100, 125, 85, 110), FLAT])
+def test_close_below_stop_exits_next_open():
+    rows = [FLAT, (98, 101, 97, 100), (95, 96, 85, 88), (87, 89, 86, 88), FLAT]
+    t = run(rows).trades[0]
+    assert t.exit_date == str(pd.bdate_range("2025-01-02", periods=5)[3].date())
+    assert t.exit_price == 87 and "收盤跌破停損" in t.exit_reason
+
+
+def test_entry_day_close_below_stop_exits_next_open():
+    rows = [FLAT, (98, 101, 85, 89), (88, 90, 87, 89), FLAT]
+    t = run(rows).trades[0]
+    assert t.entry_date != t.exit_date
+    assert t.exit_price == 88 and "收盤跌破停損" in t.exit_reason
+
+
+def test_next_open_can_be_far_below_stop():
+    rows = [FLAT, (98, 101, 97, 100), (92, 93, 85, 86), (80, 82, 78, 81), FLAT]
+    t = run(rows).trades[0]
+    assert t.exit_price == 80          # 隔天跳空，賣得比停損價 90 低很多
+
+
+def test_target_touched_intraday_sells_before_close_check():
+    # 同一根 K 線最高碰到停利、收盤跌破停損：盤中已經賣在停利價
+    r = run([FLAT, (98, 101, 97, 100), (100, 125, 85, 88), FLAT])
     t = r.trades[0]
-    assert t.exit_price == 90 and "停損" in t.exit_reason
+    assert t.exit_price == 120 and "停利" in t.exit_reason
 
 
-def test_gap_down_through_stop_exits_at_open():
-    r = run([FLAT, (98, 101, 97, 100), (85, 86, 80, 82), FLAT])
-    t = r.trades[0]
-    assert t.exit_price == 85 and "跳空" in t.exit_reason
+def test_open_below_buy_zone_low_does_not_fill():
+    # 區間 100–105、停損 95：開盤 97 是跳空跌破支撐，不接
+    r = run([FLAT, (97, 99, 96, 98), FLAT, FLAT], buy=(100, 105), stop=95, target=130)
+    assert r.trades == []
+
+
+@pytest.mark.parametrize("open_", [100, 105])
+def test_open_at_buy_zone_edges_fills(open_):
+    r = run([FLAT, (open_, open_ + 1, open_ - 1, open_), FLAT, FLAT], buy=(100, 105), stop=95, target=130)
+    assert r.trades and r.trades[0].entry_price == open_
 
 
 def test_take_profit_at_target():
@@ -108,6 +135,13 @@ def test_locked_limit_down_cannot_sell_until_next_day():
     # 第 3 天跌停鎖死賣不掉，第 4 天開盤跳空出場
     assert t.exit_date == str(pd.bdate_range("2025-01-02", periods=5)[3].date())
     assert t.exit_price == 85
+
+
+def test_two_locked_limit_down_days_then_sell():
+    rows = [FLAT, (98, 101, 97, 100), (90.1, 90.1, 90.1, 90.1), (81.1, 81.1, 81.1, 81.1), (80, 82, 79, 81), FLAT]
+    t = run(rows, stop=91).trades[0]
+    assert t.exit_date == str(pd.bdate_range("2025-01-02", periods=6)[4].date())
+    assert t.exit_price == 80
 
 
 def test_bearish_signal_exits_next_open():

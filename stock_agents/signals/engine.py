@@ -31,7 +31,7 @@
   - 太冷門（近 20 日平均成交量低於 min_avg_volume_lots 張）
   - 價位關係不成立：必須 停損 < 買進下緣 ≤ 買進上緣 < 賣出下緣
   - 以買進上緣成交、扣掉手續費與證交稅後，報酬風險比低於 min_reward_risk
-訊號只對下一個交易日有效（valid_until，依證交所休市日曆；沒有日曆就留空）；開盤跳空高於買進區間不追，低於停損不買。
+訊號只對下一個交易日有效（valid_until，依證交所休市日曆；沒有日曆就留空）；開盤要落在買進區間內才買；停損是收盤確認（STOP_RULE）。
 """
 from __future__ import annotations
 
@@ -318,6 +318,11 @@ def compute_signal(
 
 # ---------------------------------------------------------------- 文字輸出
 
+# 每日卡片、手冊、回測共用的觸發規則（dots 在 #19：卡片和回測要同一套）
+STOP_RULE = "收盤跌破才算，隔天開盤出場；盤中跌破但收盤站回不算，跳空或跌停時會賣得更低"
+ENTRY_RULE = "開盤落在區間內才買；開盤高於上緣不追，低於下緣（跳空跌破支撐）也不接"
+
+
 def valid_text(valid_until: Optional[str]) -> str:
     """「只對 X 有效」的 X；沒有休市日曆時不寫日期"""
     if valid_until:
@@ -337,13 +342,13 @@ def format_signal_text(sig: Signal, name: str = "") -> str:
         lines += [f"・{n}" for n in sig.notes]
         return "\n".join(lines)
     if sig.buy_zone:
-        lines.append(f"・參考買進區間：{_zone(sig.buy_zone)}（拉回才買，不追高）")
-        lines.append(f"・只對{valid_text(sig.valid_until)}有效；開盤直接高於區間就不追，低於停損就不買")
+        lines.append(f"・參考買進區間：{_zone(sig.buy_zone)}（{ENTRY_RULE}）")
+        lines.append(f"・只對{valid_text(sig.valid_until)}有效，沒買到就作廢")
     else:
         lines.append("・不列買點：" + "；".join(sig.no_buy_reasons))
     lines.append(f"・參考賣出區間：{_zone(sig.sell_zone)}")
     if sig.stop_loss is not None:
-        lines.append(f"・停損參考：{sig.stop_loss:g}（收盤跌破就考慮出場；隔天不一定能按這個價位賣出）")
+        lines.append(f"・停損參考：{sig.stop_loss:g}（{STOP_RULE}）")
     lines.append("・依據：")
     lines += [f"    {'+' if r.points > 0 else '−' if r.points < 0 else '·'} {r.reason}" for r in sig.rules]
     lines += [f"・{n}" for n in sig.notes]

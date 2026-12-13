@@ -134,7 +134,7 @@ def test_holding_card_alert_wording():
     text = daily.format_report_text(holding_report())
     assert "【你手上的股票】" in text
     assert "持有 1,060 股，成本 205.6" in text
-    assert "收盤 198 低於你設定的警戒價 200（2026-12-11 資料）" in text
+    assert "收盤 198 低於你設定的警戒價 200（2026-12-11 資料；依收盤確認的規則，隔天開盤出場）" in text
     assert "明天不一定能按這個價位賣出，是否出場由你決定" in text
 
 
