@@ -92,7 +92,7 @@ backtest_signals:
   max_daily: 15             # 每天最多挑幾檔有買點的（和每日報告同一套挑選規則）
   horizon_days: 20          # 歷史頻率：看訊號後第 20 個交易日
   min_samples: 30           # 歷史頻率樣本少於 30 次不顯示百分比
-  max_suspend_days: 20      # 持股連續 20 個交易日沒成交（停牌、下市）就以最後收盤價出場
+  max_suspend_days: 20      # 持股連續 20 個交易日沒成交（停牌、下市）→ 不假設賣出，回測標成無法公平比較
   benchmark: "0050"         # 比較對象（含息）
 
 # 持股（計畫 §4.3）：把元大匯出的庫存檔（CSV 或 Excel）放進 portfolio/ 資料夾，不會上傳

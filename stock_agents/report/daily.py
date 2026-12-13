@@ -71,12 +71,9 @@ def build_warnings(backtest=None, regime=None, explanations: Optional[Explanatio
     if backtest is None:
         w.append("這套訊號還沒有回測結果，沒有經過歷史驗證，請只當參考")
     else:
-        if not backtest.comparable:
-            w.append("回測無法公平比較：" + "；".join(backtest.comparability_notes) + "，不判定有沒有贏 0050")
-        elif not backtest.out_sample.beat_benchmark:
-            w.append("樣本外回測沒有贏過 0050（含息），請把訊號當參考，不要當保證")
-        if backtest.exploratory:
-            w.append("回測用的是現在的股票名單（探索性），結果偏樂觀")
+        from stock_agents.backtest.signal_backtest import verdict_lines
+
+        w.extend(verdict_lines(backtest))   # 和 CLI 共用：只有可判定時才講贏或沒贏 0050
     if regime is not None and regime.bearish is None:
         w.append(regime.reason)
     elif regime is not None and regime.bearish:
