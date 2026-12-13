@@ -11,11 +11,12 @@
 
 成交規則（一律用對策略不利的順序）：
 - 第 t 日收盤產生訊號，最早第 t+1 日開盤成交；訊號只對 t+1 有效
-- t+1 開盤高於買進區間上緣：不追、不成交；開盤低於停損：不買
+- t+1 開盤要落在參考買進區間內才成交：高於上緣不追；低於下緣（跳空跌破支撐）也不接
 - 一價到底的漲停（開高低收同價、漲幅約 10%）：買不到；一價到底的跌停：賣不掉，隔天再賣
-- 買進當天最低價碰到停損：視為「先買到、再被停損」
-- 持有中：開盤就跌破停損 → 以開盤價出場；盤中碰到停損 → 以停損價出場；
-  同一根 K 線同時碰到停損與停利 → 先算停損
+- 停損是「收盤確認」（和每日卡片、持股警戒同一個規則）：某天收盤低於停損價，
+  隔天開盤出場，開盤可能比停損價低很多；盤中跌破但收盤站回不算。買進當天也一樣
+- 停利是「盤中觸及」：最高價碰到賣出區間下緣就以 max(開盤, 下緣) 賣出
+  （可以先掛限價賣單）；已經決定隔天開盤出場的部位，開盤先賣，不再算停利
 - 停利 = 進場當時的賣出區間下緣；停損在進場時固定，之後不會往下調
 - 持有的股票訊號轉為偏空 → 隔天開盤出場
 - 連續 max_suspend_days 個交易日沒有成交資料（停牌、下市）→ 以最後收盤價出場並註明
@@ -293,7 +294,7 @@ def simulate_period(
 
     cash = capital
     open_trades: dict[str, Trade] = {}
-    exit_next: set[str] = set()
+    exit_next: dict[str, str] = {}   # 收盤後決定、隔天開盤出場的部位與原因
     pending: list = []          # 前一天挑出、今天開盤試買的訊號
     closed: list[Trade] = []
     equity_rows = []
@@ -313,7 +314,7 @@ def simulate_period(
         cash += t.proceeds
         closed.append(t)
         open_trades.pop(t.stock_id, None)
-        exit_next.discard(t.stock_id)
+        exit_next.pop(t.stock_id, None)
 
     for d in dates:
         # ---- 1. 除息：前一天收盤持有就入帳
@@ -336,13 +337,9 @@ def simulate_period(
             lock = _locked(bar, s.prev_close(d))
             if lock == "down":
                 continue          # 跌停鎖死賣不掉
-            o, h, l = float(bar["open"]), float(bar["max"]), float(bar["min"])
+            o, h = float(bar["open"]), float(bar["max"])
             if sid in exit_next:
-                close_trade(t, d, o, "訊號轉為偏空，隔天開盤出場")
-            elif o <= t.stop:
-                close_trade(t, d, o, "開盤跳空跌破停損，以開盤價出場")
-            elif l <= t.stop:
-                close_trade(t, d, t.stop, "盤中跌破停損")
+                close_trade(t, d, o, exit_next[sid])
             elif h >= t.target:
                 close_trade(t, d, max(o, t.target), "碰到參考賣出區間，停利")
 
@@ -355,10 +352,10 @@ def simulate_period(
             bar = s.bar(d)
             if bar is None or _locked(bar, s.prev_close(d)) == "up":
                 continue
-            o, l = float(bar["open"]), float(bar["min"])
+            o = float(bar["open"])
             lo, hi = sig.buy_zone
-            if o > hi or o < sig.stop_loss:
-                continue
+            if not (lo <= o <= hi):
+                continue          # 開盤要落在參考買進區間內：高於上緣不追，低於下緣代表跳空跌破支撐，也不接
             budget = min(cash, last_equity / max_pos)
             shares = int(budget // (o * (1 + FEE_RATE)))
             while shares > 0 and buy_cost(o, shares, min_fee) > cash:
@@ -369,11 +366,15 @@ def simulate_period(
             cash -= cost
             t = Trade(sid, str(d.date()), round(o, 2), shares, sig.stop_loss, sig.sell_zone[0], cost=round(cost, 2))
             open_trades[sid] = t
-            if l <= t.stop and _locked(bar, s.prev_close(d)) != "down":
-                close_trade(t, d, t.stop, "買進當天就跌破停損（假設先買到再停損）")
         pending = []
 
-        # ---- 4. 收盤後算訊號
+        # ---- 4. 收盤確認停損：收盤低於停損價，隔天開盤出場（和每日卡片、持股警戒同一個規則）
+        for sid, t in open_trades.items():
+            bar = stocks[sid].bar(d)
+            if bar is not None and float(bar["close"]) < t.stop:
+                exit_next[sid] = "收盤跌破停損，隔天開盤出場"
+
+        # ---- 5. 收盤後算訊號
         signals = []
         for sid, s in stocks.items():
             ok, _ = eligible_on(sid, d, s.ind, membership)
@@ -383,14 +384,14 @@ def simulate_period(
             signals.append(sig)
             signal_log.append(SignalLog(str(d.date()), sid, sig.stance, sig.buy_zone, sig.stop_loss, sig.sell_zone))
             if sid in open_trades and sig.stance == "bearish":
-                exit_next.add(sid)
+                exit_next.setdefault(sid, "訊號轉為偏空，隔天開盤出場")
             if sig.has_buy_point:
                 samples.append((sid, d))
         selection = select_daily(signals, holdings=open_trades.keys(), max_daily=int(cfg["max_daily"]))
         if d != period_end:
             pending = list(selection.featured)
 
-        # ---- 5. 收盤權益
+        # ---- 6. 收盤權益
         value = cash
         for sid, t in open_trades.items():
             _, c = stocks[sid].last_close_before(d)

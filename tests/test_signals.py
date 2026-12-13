@@ -192,7 +192,7 @@ def test_format_signal_text(uptrend, downtrend):
     down = format_signal_text(compute_signal("9999", downtrend, cfg={}))
     assert "偏空" in down and "參考買進區間" not in down
     assert "不列買點" in down
-    assert "隔天不一定能按這個價位賣出" in down
+    assert "收盤跌破才算" in down
 
 
 def test_signal_command_reads_db(temp_db, random_walk_price, capsys, monkeypatch):
@@ -267,5 +267,5 @@ def test_buy_point_text_mentions_gap_rule(uptrend):
     from stock_agents.signals import format_signal_text
 
     text = format_signal_text(compute_signal("9999", uptrend, cfg={}))
-    assert "開盤直接高於區間就不追" in text
+    assert "開盤落在區間內才買" in text and "低於下緣" in text
     assert "這個交易日有效" in text

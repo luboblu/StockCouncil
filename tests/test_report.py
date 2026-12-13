@@ -8,7 +8,7 @@ import pytest
 
 from stock_agents import llm
 from stock_agents.report import daily, explain
-from stock_agents.signals.engine import Rule, Signal
+from stock_agents.signals.engine import STOP_RULE, Rule, Signal
 
 
 def bull(sid="2308", **kw):
@@ -137,8 +137,8 @@ def test_card_states_validity_no_chase_and_stop_not_guaranteed():
     rep = daily.build_daily_report([bull()], backtest=backtest(), use_llm=False)
     text = daily.format_report_text(rep)
     assert "只對 2026-12-14 這個交易日有效" in text
-    assert "開盤直接高於 412 就不追" in text
-    assert "不一定能按這個價位賣出" in text
+    assert "開盤不在 405–412 之間就不買" in text
+    assert STOP_RULE in text
     assert "歷史頻率（不是勝率）" in text and "60%" in text
 
 
@@ -221,3 +221,18 @@ def test_warning_when_calendar_missing():
     assert any("休市日曆" in w for w in rep.warnings)
     text = daily.format_report_text(rep)
     assert "日期未確認" in text and "None" not in text
+
+
+def test_stop_rule_same_on_every_interface():
+    """dots 在 #19：卡片、Telegram、手冊、回測說明用同一個停損觸發規則（收盤確認）"""
+    from pathlib import Path
+
+    from stock_agents.backtest import signal_backtest
+
+    rep = daily.build_daily_report([bull()], use_llm=False)
+    assert STOP_RULE in daily.format_report_text(rep)          # CLI 與網頁（共用 card_lines）
+    assert "停損看收盤" in daily.format_telegram(rep)
+    assert "盤中跌破" not in daily.format_telegram(rep) or "不算" in daily.format_telegram(rep)
+    assert "收盤確認" in signal_backtest.__doc__
+    guide = (Path(__file__).resolve().parents[1] / "docs" / "BEGINNER_GUIDE.md").read_text(encoding="utf-8")
+    assert "收盤跌破停損" in guide and "盤中跌破但收盤站回" in guide
