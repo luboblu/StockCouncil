@@ -6,8 +6,12 @@
 - 同一天多檔有買點時，依每日挑選的順序（總分高、成交量大優先）先買
 - 閒置現金不計息；手續費 0.1425%（最低 20 元）、證交稅股票 0.3% / ETF 0.1%
 - 期末持股以收盤價、扣掉賣出手續費與證交稅估值（修正 A1 發現的期末權益沒扣成本）
-- 配息：除息日前一天收盤還持有，就把每股現金股利 × 股數記成現金（不再投入）。
-  策略和 0050 用同一個口徑。
+- 公司行動（策略和 0050 用同一個口徑）：除權息／分割日前一天收盤還持有才算
+  - 現金股利：每股現金 × 股數記成現金（不再投入）
+  - 配股、分割、反分割：股數乘上倍數，零股以除權後參考價折成現金；
+    策略部位的停損、停利價同步除以倍數（例如 0050 在 2025-06-18 一拆四：200 股 → 800 股）
+  - 開盤和前一天收盤差超過 15%（台股漲跌幅 10%）卻沒有任何除權息或分割紀錄
+    → 視為有沒記錄的公司行動，整份回測標成「無法公平比較」，不判定有沒有贏 0050
 
 成交規則（一律用對策略不利的順序）：
 - 第 t 日收盤產生訊號，最早第 t+1 日開盤成交；訊號只對 t+1 有效
@@ -19,7 +23,11 @@
   （可以先掛限價賣單）；已經決定隔天開盤出場的部位，開盤先賣，不再算停利
 - 停利 = 進場當時的賣出區間下緣；停損在進場時固定，之後不會往下調
 - 持有的股票訊號轉為偏空 → 隔天開盤出場
-- 連續 max_suspend_days 個交易日沒有成交資料（停牌、下市）→ 以最後收盤價出場並註明
+- 停牌：不假設能用最後收盤價賣掉。部位留著、佔著名額、以最後收盤價估值，現金不會增加；
+  連續 max_suspend_days 個交易日沒有成交 → 整份回測標成「無法公平比較」
+
+結論：只有「能公平比較、不是探索性、有 0050 結果」（decision_ready）才寫贏或沒贏 0050；
+其他情況標題固定以「探索性結果，不判定策略是否勝過 0050」或「無法公平比較」開頭
 
 資料截點：訊號只用第 t 日（含）以前的 K 線、法人、大盤資料；指標都是只往回看的計算
 （移動平均、ewm），所以整段算一次再切到第 t 日，結果和當時算的一樣。測試會插入未來資料驗證。
@@ -80,39 +88,138 @@ def sell_proceeds(price: float, shares: int, etf: bool, min_fee: float) -> float
 
 # ---------------------------------------------------------------- 配息
 
+def _num(x) -> pd.Series:
+    return pd.to_numeric(x, errors="coerce")
+
+
+def _finish_actions(out: pd.DataFrame, problems: list) -> pd.DataFrame:
+    out = out.copy()
+    out["date"] = pd.to_datetime(out["date"], errors="coerce")
+    bad = out["date"].isna() | out["cash"].isna() | out["stock_ratio"].isna() | (out["cash"] < 0) | (out["stock_ratio"] < 0)
+    if bad.any():
+        problems.append(f"{int(bad.sum())} 列日期或金額無法解析")
+    out = out[~bad]
+    out = out[(out["cash"] > 0) | (out["stock_ratio"] > 0)]
+    res = out.groupby("date", as_index=False)[["cash", "stock_ratio"]].sum()
+    res.attrs["problems"] = problems
+    return res
+
+
 def normalize_dividends(df: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]:
-    """把配息資料統一成 date / cash（每股現金，元）；認不得的格式回傳 None
+    """把除權息資料統一成 date / cash（每股現金，元）/ stock_ratio（每股配幾股）
+
+    回傳 None 表示整份格式認不得；個別列有問題時放在 .attrs["problems"]，
+    回測會把它列進「無法公平比較」的原因，不會靜默略過（dots 在 #18 第 4 點）。
 
     支援：
-    - 已整理好的 date, cash
-    - FinMind TaiwanStockDividendResult（除權息結果）：cash = before_price − after_price。
-      除權（配股）的價差也算進來，當成等值補償；0050 只配息不受影響。
+    - 已整理好的 date, cash（可再加 stock_ratio）
+    - FinMind TaiwanStockDividendResult（除權息結果）：依 stock_or_cache_dividend 分類
+      「息」→ 現金 = stock_and_cache_dividend（沒有就用 before_price − after_price）
+      「權」→ 配股比例 = before_price ÷ after_price − 1，不產生現金
+      「權息」或其他類型 → 這張表拆不出現金與配股，記為問題
     - FinMind TaiwanStockDividend（股利政策）：CashExDividendTradingDate 為除息日，
-      CashEarningsDistribution + CashStatutorySurplus 為每股現金股利
+      CashEarningsDistribution + CashStatutorySurplus 為每股現金；
+      StockExDividendTradingDate 為除權日，StockEarningsDistribution + StockStatutorySurplus
+      為每股配股（元，面額 10 元，所以比例 = 金額 ÷ 10）
     """
     if df is None:
         return None
     if df.empty:
-        return pd.DataFrame(columns=["date", "cash"])
+        res = pd.DataFrame(columns=["date", "cash", "stock_ratio"])
+        res.attrs["problems"] = []
+        return res
     cols = set(df.columns)
+    problems: list = []
     if {"date", "cash"} <= cols:
-        out = df[["date", "cash"]].copy()
+        out = pd.DataFrame({"date": df["date"], "cash": _num(df["cash"]),
+                            "stock_ratio": _num(df["stock_ratio"]) if "stock_ratio" in cols else 0.0})
     elif {"date", "before_price", "after_price"} <= cols:
-        out = pd.DataFrame({
-            "date": df["date"],
-            "cash": pd.to_numeric(df["before_price"], errors="coerce") - pd.to_numeric(df["after_price"], errors="coerce"),
-        })
+        if "stock_or_cache_dividend" not in cols:
+            problems.append("除權息結果沒有權／息類型欄位，分不出現金和配股")
+            res = pd.DataFrame(columns=["date", "cash", "stock_ratio"])
+            res.attrs["problems"] = problems
+            return res
+        before, after = _num(df["before_price"]), _num(df["after_price"])
+        kind = df["stock_or_cache_dividend"].astype(str).str.strip()
+        amount = _num(df["stock_and_cache_dividend"]) if "stock_and_cache_dividend" in cols else pd.Series(float("nan"), index=df.index)
+        cash = pd.Series(0.0, index=df.index)
+        ratio = pd.Series(0.0, index=df.index)
+        is_cash, is_stock = kind == "息", kind == "權"
+        cash[is_cash] = amount[is_cash].where(amount[is_cash] > 0, before[is_cash] - after[is_cash])
+        ratio[is_stock] = before[is_stock] / after[is_stock] - 1
+        other = ~(is_cash | is_stock)
+        if other.any():
+            kinds = "、".join(sorted(set(kind[other])))
+            problems.append(f"除權息類型「{kinds}」拆不出現金與配股（{int(other.sum())} 列）")
+        out = pd.DataFrame({"date": df["date"], "cash": cash, "stock_ratio": ratio})[~other]
     elif {"CashExDividendTradingDate", "CashEarningsDistribution"} <= cols:
-        cash = pd.to_numeric(df["CashEarningsDistribution"], errors="coerce").fillna(0)
+        cash = _num(df["CashEarningsDistribution"]).fillna(0)
         if "CashStatutorySurplus" in cols:
-            cash = cash + pd.to_numeric(df["CashStatutorySurplus"], errors="coerce").fillna(0)
-        out = pd.DataFrame({"date": df["CashExDividendTradingDate"], "cash": cash})
+            cash = cash + _num(df["CashStatutorySurplus"]).fillna(0)
+        parts = [pd.DataFrame({"date": df["CashExDividendTradingDate"], "cash": cash, "stock_ratio": 0.0})[cash > 0]]
+        if {"StockExDividendTradingDate", "StockEarningsDistribution"} <= cols:
+            stock = _num(df["StockEarningsDistribution"]).fillna(0)
+            if "StockStatutorySurplus" in cols:
+                stock = stock + _num(df["StockStatutorySurplus"]).fillna(0)
+            parts.append(pd.DataFrame({"date": df["StockExDividendTradingDate"], "cash": 0.0,
+                                       "stock_ratio": stock / 10})[stock > 0])
+        out = pd.concat(parts, ignore_index=True)
+    else:
+        return None
+    return _finish_actions(out, problems)
+
+
+def normalize_splits(df: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]:
+    """分割（或反分割）統一成 date / ratio（每 1 單位變成幾單位）；認不得回傳 None
+
+    支援 date, ratio，或 FinMind TaiwanStockSplitPrice 的 before_price / after_price
+    （欄位還沒用真實回傳核對）。
+    """
+    if df is None:
+        return None
+    if df.empty:
+        return pd.DataFrame(columns=["date", "ratio"])
+    cols = set(df.columns)
+    if {"date", "ratio"} <= cols:
+        out = pd.DataFrame({"date": df["date"], "ratio": _num(df["ratio"])})
+    elif {"date", "before_price", "after_price"} <= cols:
+        out = pd.DataFrame({"date": df["date"], "ratio": _num(df["before_price"]) / _num(df["after_price"])})
     else:
         return None
     out["date"] = pd.to_datetime(out["date"], errors="coerce")
     out = out.dropna()
-    out = out[out["cash"] > 0]
-    return out.groupby("date", as_index=False)["cash"].sum()
+    return out[out["ratio"] > 0].groupby("date", as_index=False)["ratio"].prod()
+
+
+def corporate_actions(dividends: Optional[pd.DataFrame], splits: Optional[pd.DataFrame]) -> dict:
+    """{日期: (每股現金, 股數倍數)}；同一天先發現金（按舊股數）再調整股數"""
+    ev: dict = {}
+    if dividends is not None and not dividends.empty:
+        for _, r in dividends.iterrows():
+            d = pd.Timestamp(r["date"])
+            c, m = ev.get(d, (0.0, 1.0))
+            ev[d] = (c + float(r["cash"]), m * (1 + float(r.get("stock_ratio", 0) or 0)))
+    if splits is not None and not splits.empty:
+        for _, r in splits.iterrows():
+            d = pd.Timestamp(r["date"])
+            c, m = ev.get(d, (0.0, 1.0))
+            ev[d] = (c, m * float(r["ratio"]))
+    return ev
+
+
+GAP_LIMIT = 0.15     # 台股漲跌幅 10%；開盤和前一天收盤差超過 15% 又沒有公司行動紀錄，就是資料沒記到
+
+
+def unexplained_gaps(price: pd.DataFrame, dates: list, events: dict) -> list:
+    """回測期間內，開盤相對前一天收盤跳超過 GAP_LIMIT、卻沒有除權息／分割紀錄的日期"""
+    df = price.copy()
+    df["date"] = pd.to_datetime(df["date"])
+    df = df.sort_values("date").reset_index(drop=True)
+    prev = df["close"].astype(float).shift(1)
+    chg = df["open"].astype(float) / prev - 1
+    lo, hi = dates[0], dates[-1]
+    mask = (df["date"] > lo) & (df["date"] <= hi) & (chg.abs() > GAP_LIMIT)
+    return [d for d in df.loc[mask, "date"] if d not in events]
 
 
 # ---------------------------------------------------------------- 資料結構
@@ -128,7 +235,7 @@ class Trade:
     exit_date: Optional[str] = None
     exit_price: Optional[float] = None
     exit_reason: str = ""
-    dividends: float = 0.0
+    dividends: float = 0.0     # 現金股利，加上配股／分割零股折成的現金
     cost: float = 0.0          # 買進總成本（含手續費）
     proceeds: float = 0.0      # 賣出淨額（扣手續費與證交稅）
 
@@ -173,6 +280,7 @@ class PeriodResult:
     freq_up_pct: Optional[float] = None      # 樣本不足時為 None
     freq_by_stock: dict = field(default_factory=dict)   # stock_id -> (樣本數, 上漲次數)
     benchmark: Optional[BenchmarkResult] = None
+    suspended: list = field(default_factory=list)       # [(股票代號, 最後有成交的日期)] 停牌超過上限的部位
 
     @property
     def beat_benchmark(self) -> Optional[bool]:
@@ -192,18 +300,48 @@ class SignalBacktestReport:
     notes: list = field(default_factory=list)
 
     @property
+    def decision_ready(self) -> bool:
+        """這份回測能不能拿來判斷「要不要照著用」：可公平比較、不是探索性、有 0050 結果"""
+        return is_decision_ready(self)
+
+    @property
     def headline(self) -> str:
-        """給每日報告（C1）引用的一句話"""
+        """給每日報告（C1）引用的一句話；只有 decision_ready 才寫贏或沒贏"""
         o = self.out_sample
-        tag = "（探索性：股票池用現在的名單）" if self.exploratory else ""
+        prefix = EXPLORATORY_HEADLINE + "：" if self.exploratory else ""
         if not self.comparable or o.benchmark is None:
             why = "；".join(self.comparability_notes) or "資料不齊"
-            return f"樣本外 {o.start}～{o.end}：訊號策略 {o.total_return_pct:+.1f}%，無法公平比較（{why}）{tag}"
+            return f"{prefix}樣本外 {o.start}～{o.end}：訊號策略 {o.total_return_pct:+.1f}%，無法公平比較（{why}）"
         b = o.benchmark
-        verdict = "贏過" if o.beat_benchmark else "沒有贏過"
-        return (f"樣本外 {o.start}～{o.end}：訊號策略 {o.total_return_pct:+.1f}%"
+        body = (f"樣本外 {o.start}～{o.end}：訊號策略 {o.total_return_pct:+.1f}%"
                 f"（最大回撤 {o.max_drawdown_pct:.1f}%），0050 含息 {b.total_return_pct:+.1f}%"
-                f"（最大回撤 {b.max_drawdown_pct:.1f}%），{verdict} 0050{tag}")
+                f"（最大回撤 {b.max_drawdown_pct:.1f}%）")
+        if not self.decision_ready:
+            return prefix + body
+        verdict = "贏過" if o.beat_benchmark else "沒有贏過"
+        return f"{body}，{verdict} 0050"
+
+
+EXPLORATORY_HEADLINE = "探索性結果，不判定策略是否勝過 0050"
+EXPLORATORY_WARNING = EXPLORATORY_HEADLINE + "（回測用的是現在的股票名單，結果偏樂觀）"
+
+
+def is_decision_ready(rep) -> bool:
+    return bool(rep.comparable) and not rep.exploratory and rep.out_sample.beat_benchmark is not None
+
+
+def verdict_lines(rep) -> list[str]:
+    """每日報告、Telegram、CLI 共用的回測結論提醒；只有 decision_ready 才講贏或沒贏"""
+    lines = []
+    if not rep.comparable:
+        lines.append("回測無法公平比較：" + "；".join(rep.comparability_notes) + "，不判定有沒有贏 0050")
+    elif rep.out_sample.beat_benchmark is None:
+        lines.append("回測沒有 0050 的結果，不判定有沒有贏 0050")
+    elif is_decision_ready(rep) and not rep.out_sample.beat_benchmark:
+        lines.append("樣本外回測沒有贏過 0050（含息），請把訊號當參考，不要當保證")
+    if rep.exploratory:
+        lines.append(EXPLORATORY_WARNING)
+    return lines
 
 
 # ---------------------------------------------------------------- 工具
@@ -283,7 +421,9 @@ def simulate_period(
     dividends: Optional[dict] = None,
     membership: Optional[pd.DataFrame] = None,
     signal_cfg: Optional[dict] = None,
+    actions: Optional[dict] = None,
 ) -> PeriodResult:
+    """actions：{股票代號: {日期: (每股現金, 股數倍數)}}；沒給就只用 dividends 的現金股利與配股"""
     from stock_agents.universe import eligible_on, select_daily
 
     capital = float(cfg["initial_capital"])
@@ -301,10 +441,9 @@ def simulate_period(
     signal_log: list[SignalLog] = []
     samples: list[tuple[str, pd.Timestamp]] = []
     last_equity = capital
-    div_maps = {}
-    for sid, df in (dividends or {}).items():
-        if df is not None and not df.empty:
-            div_maps[sid] = dict(zip(pd.to_datetime(df["date"]), df["cash"]))
+    if actions is None:
+        actions = {sid: corporate_actions(df, None) for sid, df in (dividends or {}).items()}
+    suspended: dict[str, pd.Timestamp] = {}
 
     def close_trade(t: Trade, d: pd.Timestamp, price: float, reason: str):
         nonlocal cash
@@ -317,12 +456,25 @@ def simulate_period(
         exit_next.pop(t.stock_id, None)
 
     for d in dates:
-        # ---- 1. 除息：前一天收盤持有就入帳
+        # ---- 1. 除權息、分割：前一天收盤持有才算
         for sid, t in open_trades.items():
-            amt = div_maps.get(sid, {}).get(d)
-            if amt:
-                cash += amt * t.shares
-                t.dividends += amt * t.shares
+            ev = (actions.get(sid) or {}).get(d)
+            if not ev:
+                continue
+            cash_ps, mult = ev
+            if cash_ps:
+                cash += cash_ps * t.shares
+                t.dividends += cash_ps * t.shares
+            if mult and mult != 1:
+                _, prev = stocks[sid].last_close_before(d - pd.Timedelta(days=1))
+                new = t.shares * mult
+                whole = int(math.floor(new + 1e-9))
+                frac_cash = (new - whole) * (prev or 0) / mult     # 零股以除權後參考價折現
+                cash += frac_cash
+                t.dividends += frac_cash
+                t.shares = whole
+                t.stop = round(t.stop / mult, 4)
+                t.target = round(t.target / mult, 4)
 
         # ---- 2. 持有部位：開盤與盤中出場
         for sid in list(open_trades):
@@ -330,9 +482,11 @@ def simulate_period(
             s = stocks[sid]
             bar = s.bar(d)
             if bar is None:
-                last_d, last_c = s.last_close_before(d)
-                if last_d is not None and len([x for x in dates if last_d < x <= d]) >= int(cfg["max_suspend_days"]):
-                    close_trade(t, d, last_c, f"連續 {cfg['max_suspend_days']} 個交易日沒有成交（停牌或下市），以最後收盤價出場")
+                # 停牌：不假設能用最後收盤價賣掉，部位留著、佔著名額
+                last_d, _ = s.last_close_before(d)
+                if (last_d is not None and sid not in suspended
+                        and len([x for x in dates if last_d < x <= d]) >= int(cfg["max_suspend_days"])):
+                    suspended[sid] = last_d
                 continue
             lock = _locked(bar, s.prev_close(d))
             if lock == "down":
@@ -406,9 +560,12 @@ def simulate_period(
         final += sell_proceeds(c, t.shares, stocks[sid].etf, min_fee)
     still_open = list(open_trades.values())
     for t in still_open:          # 期末仍持有：以收盤價扣出場成本估值，方便看損益
-        _, c = stocks[t.stock_id].last_close_before(period_end)
+        last_d, c = stocks[t.stock_id].last_close_before(period_end)
         t.proceeds = round(sell_proceeds(c, t.shares, stocks[t.stock_id].etf, min_fee), 2)
-        t.exit_reason = "期末仍持有（以收盤價扣出場成本估值）"
+        if last_d is not None and last_d < period_end:
+            t.exit_reason = f"期末停牌中（最後成交 {last_d.date()}），以最後收盤價估值，沒有真的賣出"
+        else:
+            t.exit_reason = "期末仍持有（以收盤價扣出場成本估值）"
     equity = pd.DataFrame(equity_rows)
     if not equity.empty:
         equity.loc[equity.index[-1], "equity"] = final
@@ -446,12 +603,14 @@ def simulate_period(
         freq_up=up,
         freq_up_pct=pct,
         freq_by_stock={k: tuple(v) for k, v in by_stock.items()},
+        suspended=[(sid, str(ld.date())) for sid, ld in suspended.items()],
     )
 
 
 def simulate_benchmark(price: pd.DataFrame, dates: list, cfg: dict,
-                       dividends: Optional[pd.DataFrame], stock_id: str = "0050") -> Optional[BenchmarkResult]:
-    """0050 買進持有：第一天開盤全部買進（整股），除息入帳現金，期末扣出場成本"""
+                       dividends: Optional[pd.DataFrame], stock_id: str = "0050",
+                       splits: Optional[pd.DataFrame] = None) -> Optional[BenchmarkResult]:
+    """0050 買進持有：第一天開盤全部買進（整股），除息入帳現金、分割調整股數，期末扣出場成本"""
     df = price.copy()
     df["date"] = pd.to_datetime(df["date"])
     df = df[(df["date"] >= dates[0]) & (df["date"] <= dates[-1])].sort_values("date")
@@ -465,16 +624,23 @@ def simulate_benchmark(price: pd.DataFrame, dates: list, cfg: dict,
         shares -= 1
     cash = capital - buy_cost(o, shares, min_fee)
     divs = 0.0
-    div_map = {}
-    if dividends is not None and not dividends.empty:
-        div_map = dict(zip(pd.to_datetime(dividends["date"]), dividends["cash"]))
+    events = corporate_actions(dividends, splits)
     values = []
+    prev_close = None
     for _, row in df.iterrows():
-        if row["date"] != df["date"].iloc[0] and row["date"] in div_map:
-            amt = div_map[row["date"]] * shares
-            cash += amt
-            divs += amt
+        ev = events.get(row["date"]) if row["date"] != df["date"].iloc[0] else None
+        if ev:
+            cash_ps, mult = ev
+            if cash_ps:
+                cash += cash_ps * shares
+                divs += cash_ps * shares
+            if mult and mult != 1:
+                new = shares * mult
+                whole = int(math.floor(new + 1e-9))
+                cash += (new - whole) * (prev_close or 0) / mult
+                shares = whole
         values.append(cash + shares * float(row["close"]))
+        prev_close = float(row["close"])
     final = cash + sell_proceeds(float(df["close"].iloc[-1]), shares, True, min_fee)
     values[-1] = final
     return BenchmarkResult(stock_id, round(final, 0), round((final / capital - 1) * 100, 2),
@@ -496,8 +662,10 @@ def run_signal_backtest(
     exploratory: Optional[bool] = None,
     cfg: Optional[dict] = None,
     signal_cfg: Optional[dict] = None,
+    splits: Optional[dict] = None,
 ) -> SignalBacktestReport:
-    """prices：{股票代號: FinMind 日K}；dividends：{股票代號: 配息資料}，None 表示沒抓配息"""
+    """prices：{股票代號: FinMind 日K}；dividends：{股票代號: 配息資料}，None 表示沒抓配息；
+    splits：{股票代號: 分割資料}，None 表示沒有分割資料（改用開盤跳空檢查）"""
     c = backtest_config() if cfg is None else {**DEFAULTS, **cfg}
     start, end = pd.Timestamp(start), pd.Timestamp(end)
     etf_set = {str(x) for x in etf_ids}
@@ -514,6 +682,7 @@ def run_signal_backtest(
     norm_divs = None
     if dividends is not None:
         norm_divs = {sid: normalize_dividends(df) for sid, df in dividends.items()}
+    norm_splits = {sid: normalize_splits(df) for sid, df in (splits or {}).items()}
 
     bench_id = str(c["benchmark"])
     comparable = True
@@ -538,21 +707,51 @@ def run_signal_backtest(
         if bdiv is None or (span_days > 400 and bdiv[(bdiv["date"] >= all_dates[0]) & (bdiv["date"] <= all_dates[-1])].empty):
             comparable = False
             comp_notes.append(f"{bench_id} 期間內沒有任何配息紀錄，配息資料可能不齊")
+        for sid, df in norm_divs.items():
+            probs = df.attrs.get("problems") if df is not None else None
+            if probs:
+                comparable = False
+                comp_notes.append(f"{sid} 配息資料有問題（{'；'.join(probs)}）")
+
+    bad_split = [sid for sid, df in norm_splits.items() if df is None]
+    if bad_split:
+        comparable = False
+        comp_notes.append(f"分割資料格式認不得：{', '.join(bad_split)}")
+    actions = {sid: corporate_actions((norm_divs or {}).get(sid), norm_splits.get(sid))
+               for sid in set(stocks) | {bench_id}}
+    gap_prices = {sid: s for sid, s in prices.items() if sid in stocks}
+    if benchmark_price is not None and not benchmark_price.empty:
+        gap_prices[bench_id] = benchmark_price
+    for sid, p in gap_prices.items():
+        gaps = unexplained_gaps(p, all_dates, actions.get(sid, {}))
+        if gaps:
+            comparable = False
+            shown = "、".join(str(g.date()) for g in gaps[:3]) + ("…" if len(gaps) > 3 else "")
+            comp_notes.append(f"{sid} 在 {shown} 開盤跳動超過 {GAP_LIMIT:.0%} 卻沒有除權息或分割紀錄，"
+                              "疑似有沒記錄的公司行動")
 
     results = []
     for label, ds in periods:
         r = simulate_period(stocks, ds, label, c, market=market, dividends=norm_divs,
-                            membership=membership, signal_cfg=signal_cfg)
+                            membership=membership, signal_cfg=signal_cfg, actions=actions)
         if benchmark_price is not None and not benchmark_price.empty:
             bdiv = (norm_divs or {}).get(bench_id)
-            r.benchmark = simulate_benchmark(benchmark_price, ds, c, bdiv, bench_id)
+            r.benchmark = simulate_benchmark(benchmark_price, ds, c, bdiv, bench_id,
+                                             splits=norm_splits.get(bench_id))
+        for sid, last_d in r.suspended:
+            comparable = False
+            comp_notes.append(f"{label} {sid} 從 {last_d} 之後停牌超過 {c['max_suspend_days']} 個交易日，"
+                              "部位沒有假設賣出、一直佔著名額")
         results.append(r)
+    notes_split = []
+    if splits is None:
+        notes_split.append("沒有分割資料，改用開盤跳空檢查有沒有漏掉的分割或減資")
 
     if exploratory is None:
         from stock_agents.universe import is_point_in_time
 
         exploratory = membership is None and not is_point_in_time()
-    notes = []
+    notes = notes_split
     if exploratory:
         notes.append("股票池用的是現在的名單，沒有還原當時的成分股，結果偏樂觀，只能當探索參考")
     return SignalBacktestReport(results[0], results[1], sorted(stocks), comparable, comp_notes,
@@ -576,8 +775,8 @@ def backtest_from_db(stock_ids: list, months: Optional[int] = None):
         except Exception:  # 還沒抓過資料時資料表不存在
             return None
 
-    prices, chips, divs = {}, {}, {}
-    div_table_ok = True
+    prices, chips, divs, splits = {}, {}, {}, {}
+    div_table_ok = split_table_ok = True
     for sid in dict.fromkeys(list(stock_ids) + [bench_id]):
         price = load("daily_price", sid)
         if price is None or price.empty:
@@ -589,6 +788,10 @@ def backtest_from_db(stock_ids: list, months: Optional[int] = None):
         if d is None:
             div_table_ok = False
         divs[sid] = d
+        sp = load("split_price", sid)
+        if sp is None:
+            split_table_ok = False
+        splits[sid] = sp
     targets = {sid: p for sid, p in prices.items() if sid in stock_ids}
     if not targets:
         messages.append("指定的股票都沒有日K資料，請先執行 python main.py fetch --all")
@@ -606,6 +809,7 @@ def backtest_from_db(stock_ids: list, months: Optional[int] = None):
         etf_ids=[s for s in prices if is_etf(s)],
         membership=load_membership(),
         cfg=cfg,
+        splits=splits if split_table_ok else None,
     )
     return rep, messages
 
@@ -631,10 +835,10 @@ def _period_lines(p: PeriodResult, min_samples: int) -> list[str]:
 def format_signal_backtest(rep: SignalBacktestReport, min_samples: Optional[int] = None) -> str:
     ms = int(backtest_config()["min_samples"] if min_samples is None else min_samples)
     lines = [rep.headline, "=" * 60]
-    if not rep.comparable:
-        lines.append("⚠️ 無法公平比較：" + "；".join(rep.comparability_notes))
-    elif not rep.out_sample.beat_benchmark:
-        lines.append("⚠️ 樣本外沒有贏過 0050（含息）。這套訊號目前只能當參考，不建議照著操作。")
+    for v in verdict_lines(rep):
+        lines.append("⚠️ " + v)
+    if rep.decision_ready and not rep.out_sample.beat_benchmark:
+        lines.append("⚠️ 這套訊號目前只能當參考，不建議照著操作。")
     for n in rep.notes:
         lines.append("⚠️ " + n)
     lines.append("")

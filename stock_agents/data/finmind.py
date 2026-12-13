@@ -23,6 +23,7 @@ DATASETS = {
     "TaiwanStockMarginPurchaseShortSale": "margin_short",     # 融資融券
     "TaiwanStockPER": "per_pbr",                              # 本益比/股價淨值比/殖利率
     "TaiwanStockDividendResult": "dividend_result",           # 除權息結果（訊號回測計入配息用）
+    "TaiwanStockSplitPrice": "split_price",                   # 分割／反分割參考價（回測調整股數用；欄位待用真實資料核對）
     # "TaiwanStockPriceAdj": "daily_price_adj",  # 還原股價需 FinMind 贊助會員，升級後可打開
 }
 

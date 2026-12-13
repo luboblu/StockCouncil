@@ -150,14 +150,43 @@ def test_bearish_signal_exits_next_open():
     assert t.exit_price == 103 and "偏空" in t.exit_reason
 
 
-def test_delisted_stock_exits_at_last_close():
-    # 這檔第 3 天後沒有資料，另一檔繼續有交易日
+class AlwaysBuy(sb._Stock):
+    """每天都有買點的另一檔，用來看停牌部位有沒有讓出名額"""
+
+    def signal(self, d, market, cfg):
+        return Signal(self.stock_id, str(d.date()), 100.0, "bullish", score=4, buy_zone=(95, 105),
+                      stop_loss=90, sell_zone=(150, 152), avg_volume_lots=2000)
+
+
+def test_suspended_position_keeps_slot_and_adds_no_cash():
+    # 1111 第 3 天後停牌 25 天；不假設用最後收盤價賣掉、現金不增加、2222 也買不進來
+    cfg = {**CFG, "max_suspend_days": 20}
     held = StubStock(bars([FLAT, (98, 101, 97, 100), (100, 101, 99, 97)]))
-    other = sb._Stock("2222", bars([FLAT] * 10, stock_id="2222"), None, etf=False)
+    other = AlwaysBuy("2222", bars([FLAT] * 28, stock_id="2222"), None, etf=False)
     dates = list(other.ind["date"])
-    r = sb.simulate_period({"1111": held, "2222": other}, dates, "test", CFG)
-    t = [x for x in r.trades if x.stock_id == "1111"][0]
-    assert t.exit_price == 97 and "停牌或下市" in t.exit_reason
+    r = sb.simulate_period({"1111": held, "2222": other}, dates, "test", cfg)
+    assert [t.stock_id for t in r.trades] == ["1111"]
+    t = r.trades[0]
+    assert t.exit_date is None and "停牌" in t.exit_reason and "沒有真的賣出" in t.exit_reason
+    eq = r.equity["equity"].tolist()
+    cash = 1_000_000 - t.cost
+    assert all(abs(v - (cash + t.shares * 97)) < 0.01 for v in eq[3:-1])   # 一直用最後收盤估值，現金不變
+    assert r.suspended == [("1111", str(dates[2].date()))]
+
+
+def test_long_suspension_makes_report_not_comparable(monkeypatch):
+    real = sb.simulate_period
+
+    def fake(*a, **kw):
+        r = real(*a, **kw)
+        r.suspended = [("1101", "2025-03-03")]
+        return r
+
+    monkeypatch.setattr(sb, "simulate_period", fake)
+    rep = full_run(universe(), exploratory=False)
+    assert not rep.comparable and not rep.decision_ready
+    assert any("停牌超過" in n for n in rep.comparability_notes)
+    assert "無法公平比較" in rep.headline and "贏過" not in rep.headline
 
 
 def test_final_equity_deducts_exit_costs():
@@ -187,17 +216,109 @@ def test_costs_min_fee_and_etf_tax():
     assert round(etf - stock, 2) == round(100_000 * (0.003 - 0.001), 2)
 
 
-def test_normalize_dividend_formats():
-    res = sb.normalize_dividends(pd.DataFrame({
-        "date": ["2025-07-18"], "stock_id": ["0050"], "before_price": [190.0], "after_price": [189.0],
-    }))
-    assert res["cash"].tolist() == [1.0]
+def result_rows(kind, before, after, amount):
+    return pd.DataFrame({"date": ["2025-07-18"], "stock_id": ["1111"], "before_price": [before],
+                         "after_price": [after], "stock_and_cache_dividend": [amount],
+                         "stock_or_cache_dividend": [kind]})
+
+
+def test_dividend_result_pure_cash():
+    res = sb.normalize_dividends(result_rows("息", 190.0, 189.0, 1.0))
+    assert res["cash"].tolist() == [1.0] and res["stock_ratio"].tolist() == [0.0]
+    assert res.attrs["problems"] == []
+
+
+def test_dividend_result_pure_stock_adds_shares_not_cash():
+    res = sb.normalize_dividends(result_rows("權", 110.0, 100.0, 1.0))
+    assert res["cash"].tolist() == [0.0]
+    assert round(res["stock_ratio"].iloc[0], 6) == 0.1
+
+
+def test_dividend_result_mixed_is_reported_not_dropped():
+    res = sb.normalize_dividends(result_rows("權息", 110.0, 99.0, 2.0))
+    assert res.empty
+    assert any("權息" in p for p in res.attrs["problems"])
+
+
+def test_dividend_result_invalid_rows_are_reported():
+    no_type = sb.normalize_dividends(pd.DataFrame({"date": ["2025-07-18"], "before_price": [190.0],
+                                                   "after_price": [189.0]}))
+    assert no_type.empty and any("類型" in p for p in no_type.attrs["problems"])
+    bad = sb.normalize_dividends(result_rows("權", "x", 100.0, 1.0))
+    assert bad.empty and any("無法解析" in p for p in bad.attrs["problems"])
+
+
+def test_dividend_policy_format_cash_and_stock():
     pol = sb.normalize_dividends(pd.DataFrame({
         "CashExDividendTradingDate": ["2025-01-17"], "CashEarningsDistribution": [2.5], "CashStatutorySurplus": [0.5],
+        "StockExDividendTradingDate": ["2025-02-03"], "StockEarningsDistribution": [1.0],
     }))
-    assert pol["cash"].tolist() == [3.0]
+    assert pol["cash"].tolist() == [3.0, 0.0]
+    assert pol["stock_ratio"].tolist() == [0.0, 0.1]
     assert sb.normalize_dividends(pd.DataFrame({"foo": [1]})) is None
     assert sb.normalize_dividends(None) is None
+
+
+def test_normalize_splits():
+    sp = sb.normalize_splits(pd.DataFrame({"date": ["2025-06-18"], "before_price": [188.65], "after_price": [47.16]}))
+    assert round(sp["ratio"].iloc[0]) == 4
+    assert sb.normalize_splits(pd.DataFrame({"foo": [1]})) is None
+
+
+# ---------------------------------------------------------------- 分割與配股
+
+def test_benchmark_split_keeps_value():
+    # 200 元 × 1 → 50 元 × 4，價值不變，不能算成虧損
+    flat = bars([(200, 201, 199, 200)] * 4, stock_id="0050")
+    split = bars([(200, 201, 199, 200)] * 2 + [(50, 50.25, 49.75, 50)] * 2, stock_id="0050")
+    dates = list(pd.to_datetime(flat["date"]))
+    sp = pd.DataFrame({"date": [dates[2]], "ratio": [4.0]})
+    a = sb.simulate_benchmark(flat, dates, CFG, None)
+    b = sb.simulate_benchmark(split, dates, CFG, None, splits=sp)
+    assert abs(a.final_equity - b.final_equity) <= 1
+    assert abs(a.max_drawdown_pct - b.max_drawdown_pct) < 0.01
+
+
+def test_strategy_split_adjusts_shares_stop_and_target():
+    rows = [FLAT, (98, 101, 97, 100), (25, 25.2, 24.8, 25), (25, 25.2, 24.8, 25), (25, 25.2, 24.8, 25)]
+    stock = StubStock(bars(rows))
+    dates = list(stock.ind["date"])
+    plain = sb.simulate_period({"1111": StubStock(bars(rows))}, dates, "test", CFG)
+    assert plain.trades[0].exit_reason.startswith("收盤跌破停損")     # 沒有分割紀錄會被當成暴跌
+    r = sb.simulate_period({"1111": stock}, dates, "test", CFG, actions={"1111": {dates[2]: (0.0, 4.0)}})
+    t = r.trades[0]
+    assert t.exit_date is None
+    assert t.stop == 22.5 and t.target == 30
+    assert t.shares == 4 * plain.trades[0].shares
+
+
+def test_stock_dividend_fraction_paid_in_cash():
+    rows = [FLAT, (98, 101, 97, 100), (91, 92, 90, 91), (91, 92, 90, 91)]
+    stock = StubStock(bars(rows))
+    dates = list(stock.ind["date"])
+    base = sb.simulate_period({"1111": StubStock(bars(rows))}, dates, "test", CFG,
+                              actions={"1111": {}}).trades[0].shares
+    r = sb.simulate_period({"1111": stock}, dates, "test", CFG, actions={"1111": {dates[2]: (0.0, 1.1)}})
+    t = r.trades[0]
+    new = base * 1.1
+    assert t.shares == int(new)
+    assert abs(t.dividends - (new - int(new)) * 100 / 1.1) < 1e-6
+
+
+def test_unexplained_gap_marks_not_comparable():
+    prices = universe()
+    p = prices["0050"].copy()
+    cut = len(p) - 80
+    for col in ("open", "max", "min", "close"):
+        p.loc[cut:, col] = (p.loc[cut:, col] / 4).round(2)          # 一拆四但沒有分割紀錄
+    prices["0050"] = p
+    rep = full_run(prices)
+    assert not rep.comparable
+    assert any("疑似有沒記錄的公司行動" in n for n in rep.comparability_notes)
+    split_date = p["date"].iloc[cut]
+    sp = {"0050": pd.DataFrame({"date": [split_date], "ratio": [4.0]})}
+    fixed = full_run(prices, splits=sp)
+    assert fixed.comparable, fixed.comparability_notes
 
 
 # ---------------------------------------------------------------- 完整回測
@@ -221,13 +342,13 @@ def chips_for(price, seed=0):
     return pd.DataFrame(rows)
 
 
-def full_run(prices, chips=None, dividends="default", **kw):
+def full_run(prices, chips=None, dividends="default", cfg_override=None, **kw):
     if dividends == "default":
         dividends = {sid: pd.DataFrame(columns=["date", "cash"]) for sid in prices}
         dividends["0050"] = pd.DataFrame({"date": ["2024-07-18", "2025-01-17"], "cash": [1.0, 1.2]})
     return sb.run_signal_backtest(prices, "2024-06-01", "2025-08-29", chips=chips, dividends=dividends,
-                                  benchmark_price=prices["0050"], etf_ids=["0050"], exploratory=True,
-                                  cfg={}, **kw)
+                                  benchmark_price=prices["0050"], etf_ids=["0050"],
+                                  exploratory=kw.pop("exploratory", True), cfg=cfg_override or {}, **kw)
 
 
 def before(rep, cutoff):
@@ -247,11 +368,18 @@ def test_report_has_both_periods_and_headline():
     rep = full_run(universe())
     assert rep.in_sample.end < rep.out_sample.start
     assert rep.out_sample.benchmark is not None and rep.comparable
-    assert rep.headline.startswith("樣本外")
-    assert ("贏過 0050" in rep.headline) or ("沒有贏過 0050" in rep.headline)
+    assert rep.headline.startswith("探索性結果，不判定策略是否勝過 0050：樣本外")
+    assert not rep.decision_ready
     text = sb.format_signal_backtest(rep)
+    assert "贏過" not in text
     assert "不是勝率" in text or "不顯示上漲比例" in text
-    assert "探索性" in text
+
+
+def test_only_decision_ready_report_states_verdict():
+    rep = full_run(universe(), exploratory=False)
+    assert rep.decision_ready
+    assert ("，贏過 0050" in rep.headline) or ("，沒有贏過 0050" in rep.headline)
+    assert not rep.headline.startswith("探索性")
 
 
 def test_future_chips_do_not_change_past():
@@ -342,5 +470,5 @@ def test_backtest_signals_cli(temp_db, capsys, monkeypatch):
     monkeypatch.setitem(main.CONFIG, "backtest_signals", {"months": 12})
     main.cmd_backtest_signals(["1101", "1102", "1103"], None)
     out = capsys.readouterr().out
-    assert out.startswith("樣本外")
+    assert out.startswith("探索性結果，不判定策略是否勝過 0050：樣本外")
     assert "無法公平比較" in out          # 沒抓配息資料

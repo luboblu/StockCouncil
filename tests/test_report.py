@@ -165,6 +165,14 @@ def test_warnings_identical_across_interfaces(bt, expect):
         assert w in cli and w in tg
 
 
+@pytest.mark.parametrize("bt", [backtest(beat=False, exploratory=True), backtest(beat=True, exploratory=True)])
+def test_exploratory_backtest_never_states_verdict(bt):
+    rep = daily.build_daily_report([bull()], backtest=bt, use_llm=False)
+    for text in (daily.format_report_text(rep), daily.format_telegram(rep)):
+        assert "探索性結果，不判定策略是否勝過 0050" in text
+        assert "贏過" not in text
+
+
 def test_no_buy_point_warning():
     rep = daily.build_daily_report([bear()], backtest=backtest(beat=True), use_llm=False)
     assert any("沒有符合條件的參考買點" in w for w in rep.warnings)
