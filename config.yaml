@@ -103,3 +103,7 @@ portfolio:
   columns: {}
   stops: {}                 # 你自己設定的警戒價，例如 {"2317": 200}；系統不會改
   trailing_stop: true       # 沒自己設定時：第一次列入持股那天記錄停損，之後只往上調
+
+# 台股休市日曆（python main.py holidays 會從證交所下載，存在本機）
+calendar:
+  holiday_file: data/tw_holidays.json

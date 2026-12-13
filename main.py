@@ -184,6 +184,14 @@ def cmd_report(stock_ids: list[str], use_llm: bool, with_backtest: bool, send: b
 
     from stock_agents.portfolio import load_holdings, update_stops
 
+    from datetime import date
+
+    from stock_agents import trading_calendar
+
+    today = date.today()
+    years = [today.year] + ([today.year + 1] if today.month == 12 else [])
+    for m in trading_calendar.ensure_years(years):
+        print(m)
     holdings, holdings_note = load_holdings()
     stock_ids = list(dict.fromkeys(list(stock_ids) + [h.stock_id for h in holdings]))
     signals, regime, missing = collect_signals(stock_ids)
@@ -211,6 +219,25 @@ def cmd_report(stock_ids: list[str], use_llm: bool, with_backtest: bool, send: b
 
         ok = telegram.send(format_telegram(rep))
         print("\n已推播到 Telegram" if ok else "\nTelegram 沒有設定或推播失敗（.env 的 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID）")
+
+def cmd_holidays(years: list[int]) -> None:
+    """下載證交所休市日，讓「下一個交易日」用真的交易日曆"""
+    from datetime import date
+
+    from stock_agents import trading_calendar
+
+    if not years:
+        today = date.today()
+        years = [today.year, today.year + 1]
+    for y in years:
+        try:
+            hol = trading_calendar.fetch_year(y)
+            trading_calendar.save_year(y, hol)
+            print(f"{y} 年：{len(hol)} 個平日休市日，已存到 {trading_calendar.holiday_path()}")
+        except Exception as e:
+            print(f"{y} 年：下載失敗（{e}）")
+    print("目前有日曆的年份：" + (", ".join(map(str, trading_calendar.known_years())) or "沒有"))
+
 
 def cmd_portfolio() -> None:
     """檢查持股匯出檔讀得對不對（只在本機顯示）"""
@@ -394,6 +421,9 @@ def main() -> None:
     p_rep.add_argument("--no-backtest", action="store_true", help="不跑回測（報告會提醒沒有回測）")
     p_rep.add_argument("--send", action="store_true", help="另外推播摘要到 Telegram（不含持股明細）")
 
+    p_hol = sub.add_parser("holidays", help="下載證交所休市日（訊號的有效日期要用）")
+    p_hol.add_argument("years", nargs="*", type=int, help="西元年份，省略表示今年和明年")
+
     sub.add_parser("portfolio", help="檢查持股匯出檔（portfolio/ 資料夾）讀得對不對")
 
     p_uni = sub.add_parser("universe", help="顯示或修改選股範圍、每日檔數上限、要不要用 AI 寫理由")
@@ -438,6 +468,8 @@ def main() -> None:
         cmd_universe(args)
     elif args.command == "portfolio":
         cmd_portfolio()
+    elif args.command == "holidays":
+        cmd_holidays(args.years)
     elif args.command == "paper":
         if args.paper_command == "run":
             targets = [args.stock_id] if args.stock_id else [str(s) for s in CONFIG["watchlist"]]

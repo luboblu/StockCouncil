@@ -212,3 +212,12 @@ def test_report_cli_without_llm(temp_db, capsys):
     assert "還沒有回測結果" in out
     assert "白話理由用程式模板" in out
     assert "系統不會幫你下單" in out
+
+
+def test_warning_when_calendar_missing():
+    sig = bull()
+    sig.valid_until = None
+    rep = daily.build_daily_report([sig], use_llm=False)
+    assert any("休市日曆" in w for w in rep.warnings)
+    text = daily.format_report_text(rep)
+    assert "日期未確認" in text and "None" not in text
