@@ -55,7 +55,9 @@ def market_regime(index_df: Optional[pd.DataFrame], as_of, cfg: Optional[dict] =
         return MarketRegime(None, None, None, n, None, f"大盤資料不足 {n} 天，未套用大盤濾網")
 
     last = df.iloc[-1]
-    lag = len(pd.bdate_range(last["date"], as_of)) - 1
+    from stock_agents.trading_calendar import stale_text
+
+    lag, _ = stale_text(last["date"], as_of)
     if lag > int(c["max_stale_days"]):
         return MarketRegime(str(last["date"].date()), None, None, n, None,
                             f"大盤資料停在 {last['date'].date()}，未套用大盤濾網")

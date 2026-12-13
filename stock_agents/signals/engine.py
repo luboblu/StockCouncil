@@ -31,7 +31,7 @@
   - 太冷門（近 20 日平均成交量低於 min_avg_volume_lots 張）
   - 價位關係不成立：必須 停損 < 買進下緣 ≤ 買進上緣 < 賣出下緣
   - 以買進上緣成交、扣掉手續費與證交稅後，報酬風險比低於 min_reward_risk
-訊號只對下一個交易日有效（valid_until）；開盤跳空高於買進區間不追，低於停損不買。
+訊號只對下一個交易日有效（valid_until，依證交所休市日曆；沒有日曆就留空）；開盤跳空高於買進區間不追，低於停損不買。
 """
 from __future__ import annotations
 
@@ -41,6 +41,7 @@ from typing import Optional
 
 import pandas as pd
 
+from stock_agents import trading_calendar
 from stock_agents.config import CONFIG
 
 FEE_RATE = 0.001425   # 手續費（買賣各一次）
@@ -91,7 +92,7 @@ class Signal:
     sell_zone: Optional[tuple[float, float]] = None
     stop_loss: Optional[float] = None
     avg_volume_lots: Optional[float] = None      # 近 20 日平均成交（張）
-    reward_risk: Optional[float] = None          # 以買進上緣、扣成本後計算
+    reward_risk: Optional[float] = None          # 以買進上緣、按比例費率估算（未含最低手續費），顯示用兩位小數
     valid_until: Optional[str] = None            # 訊號只對這個交易日有效
     no_buy_reasons: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
@@ -170,6 +171,11 @@ def institutional_net(chips_df: Optional[pd.DataFrame], as_of: pd.Timestamp, day
     return float(recent.sum())
 
 
+def reward_risk_ok(raw: Optional[float], threshold: float) -> bool:
+    """用原始值判斷門檻：1.496 不通過、1.500 通過（不能先四捨五入再比）"""
+    return raw is not None and raw >= threshold
+
+
 # ---------------------------------------------------------------- 主函式
 
 def compute_signal(
@@ -194,8 +200,9 @@ def compute_signal(
     as_of = pd.Timestamp(last["date"])
     close = float(last["close"])
     sig = Signal(stock_id=stock_id, date=str(as_of.date()), close=close, stance="insufficient")
-    # 下一個平日；台股國定假日不在這裡處理，報告會註明「下一個交易日」
-    sig.valid_until = str((as_of + pd.offsets.BDay(1)).date())
+    # 下一個交易日（交易所日曆）；沒有那一年的休市日曆就留空，報告寫「有效日未確認」
+    nxt = trading_calendar.next_trading_day(as_of)
+    sig.valid_until = str(nxt) if nxt else None
 
     need = max(int(c["slope_days"]), int(c["long_slope_days"]))
     required = ["ma20", "ma60", "macd_hist", "atr14"]
@@ -266,9 +273,9 @@ def compute_signal(
     if sig.long_term_bearish:
         reasons.append("長期趨勢轉空（跌破 60 日線且 60 日線往下），避免越跌越買")
     if today is not None:
-        lag = len(pd.bdate_range(as_of, pd.Timestamp(today))) - 1
+        lag, unit = trading_calendar.stale_text(as_of, pd.Timestamp(today))
         if lag > int(c["max_stale_days"]):
-            reasons.append(f"資料停在 {sig.date}，已落後 {lag} 個交易日（可能停牌或資料沒更新）")
+            reasons.append(f"資料停在 {sig.date}，已落後 {lag} {unit}（可能停牌或資料沒更新）")
     vol_ma20 = last.get("vol_ma20")
     min_vol = float(c["min_avg_volume_lots"]) * 1000
     if vol_ma20 is None or pd.isna(vol_ma20) or float(vol_ma20) < min_vol:
@@ -285,10 +292,14 @@ def compute_signal(
         cost_in = hi * (1 + FEE_RATE)
         reward = sig.sell_zone[0] * (1 - FEE_RATE - TAX_RATE) - cost_in
         risk = cost_in - sig.stop_loss * (1 - FEE_RATE - TAX_RATE)
-        sig.reward_risk = round(reward / risk, 2) if risk > 0 else None
-        if sig.reward_risk is None or sig.reward_risk < c["min_reward_risk"]:
+        raw_rr = reward / risk if risk > 0 else None
+        # 用沒四捨五入的值判斷門檻（1.496 不能因為顯示成 1.50 就過關），顯示時才取兩位
+        sig.reward_risk = round(raw_rr, 2) if raw_rr is not None else None
+        if not reward_risk_ok(raw_rr, c["min_reward_risk"]):
+            shown = "無法計算" if raw_rr is None else f"約 {raw_rr:.2f}"
             reasons.append(
-                f"扣成本後報酬風險比 {sig.reward_risk} 低於 {c['min_reward_risk']}，賺的空間不夠大"
+                f"扣成本後報酬風險比{shown}（按比例費率估算，未含最低手續費），"
+                f"低於 {c['min_reward_risk']}，賺的空間不夠大"
             )
 
     if not reasons:
@@ -307,6 +318,13 @@ def compute_signal(
 
 # ---------------------------------------------------------------- 文字輸出
 
+def valid_text(valid_until: Optional[str]) -> str:
+    """「只對 X 有效」的 X；沒有休市日曆時不寫日期"""
+    if valid_until:
+        return f" {valid_until} 這個交易日"
+    return "下一個交易日（日期未確認：還沒取得休市日曆，請執行 python main.py holidays）"
+
+
 def _zone(z: Optional[tuple[float, float]]) -> str:
     return f"{z[0]:g}–{z[1]:g}" if z else "—"
 
@@ -320,7 +338,7 @@ def format_signal_text(sig: Signal, name: str = "") -> str:
         return "\n".join(lines)
     if sig.buy_zone:
         lines.append(f"・參考買進區間：{_zone(sig.buy_zone)}（拉回才買，不追高）")
-        lines.append(f"・只對 {sig.valid_until} 這個交易日有效；開盤直接高於區間就不追，低於停損就不買")
+        lines.append(f"・只對{valid_text(sig.valid_until)}有效；開盤直接高於區間就不追，低於停損就不買")
     else:
         lines.append("・不列買點：" + "；".join(sig.no_buy_reasons))
     lines.append(f"・參考賣出區間：{_zone(sig.sell_zone)}")

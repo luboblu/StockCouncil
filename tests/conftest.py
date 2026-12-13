@@ -30,6 +30,16 @@ def make_price_df(closes, start="2024-01-02", stock_id="9999", spread=0.01, volu
     })
 
 
+@pytest.fixture(autouse=True)
+def plain_calendar():
+    """預設日曆：2020–2030 只有週末休市；要測國定假日的測試自己再 set_override"""
+    from stock_agents import trading_calendar
+
+    trading_calendar.set_override({y: [] for y in range(2020, 2031)})
+    yield
+    trading_calendar.set_override(None)
+
+
 @pytest.fixture
 def random_walk_price() -> pd.DataFrame:
     """固定亂數種子的 300 日隨機漫步，可重現"""

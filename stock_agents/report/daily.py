@@ -14,6 +14,7 @@ from typing import Optional
 import pandas as pd
 
 from stock_agents.report.explain import Explanations, explain, template_reason
+from stock_agents.signals.engine import valid_text
 
 DISCLAIMER = "⚠️ 僅供參考，不是投資建議；系統不會幫你下單。"
 
@@ -63,8 +64,10 @@ class DailyReport:
 # ---------------------------------------------------------------- 提醒
 
 def build_warnings(backtest=None, regime=None, explanations: Optional[Explanations] = None,
-                   n_featured: int = 0) -> list[str]:
+                   n_featured: int = 0, calendar_missing: bool = False) -> list[str]:
     w = []
+    if calendar_missing:
+        w.append("還沒有台股休市日曆，訊號的有效日期未確認；請執行 python main.py holidays")
     if backtest is None:
         w.append("這套訊號還沒有回測結果，沒有經過歷史驗證，請只當參考")
     else:
@@ -148,7 +151,9 @@ def build_daily_report(signals: list, regime=None, backtest=None, names: Optiona
         holdings=[card(s) for s in selection.holdings],
         dropped_for_cap=selection.dropped_for_cap,
         max_daily=n_max,
-        warnings=build_warnings(backtest, regime, exp, len(selection.featured)),
+        warnings=build_warnings(backtest, regime, exp, len(selection.featured),
+                                calendar_missing=any(s.valid_until is None and s.stance != "insufficient"
+                                                     for s in signals)),
         backtest_headline=backtest.headline if backtest is not None else None,
         holdings_note=holdings_note,
     )
@@ -191,7 +196,7 @@ def card_lines(c: StockCard) -> list[str]:
             f"・參考買進區間：{_zone(s.buy_zone)}（拉回才買，不追高）",
             f"・參考賣出區間：{_zone(s.sell_zone)}",
             f"・停損參考：{s.stop_loss:g}（收盤跌破代表判斷可能錯了；跌停或跳空時不一定能按這個價位賣出）",
-            f"・只對 {s.valid_until} 這個交易日有效；開盤直接高於 {s.buy_zone[1]:g} 就不追，低於 {s.stop_loss:g} 就不買",
+            f"・只對{valid_text(s.valid_until)}有效；開盤直接高於 {s.buy_zone[1]:g} 就不追，低於 {s.stop_loss:g} 就不買",
         ]
     elif s.stance != "insufficient" and s.no_buy_reasons:
         lines.append("・不列買點：" + "；".join(s.no_buy_reasons[:2]))
@@ -202,7 +207,7 @@ def card_lines(c: StockCard) -> list[str]:
 
 
 def format_report_text(rep: DailyReport, show_holding_details: bool = True) -> str:
-    lines = [f"📈 StockCouncil 每日訊號（{rep.as_of} 盤後，供 {rep.valid_for or '下一個交易日'} 參考）",
+    lines = [f"📈 StockCouncil 每日訊號（{rep.as_of} 盤後，供 {rep.valid_for or '下一個交易日（日期未確認）'} 參考）",
              rep.market_line]
     if rep.backtest_headline:
         lines.append(f"回測：{rep.backtest_headline}")
@@ -233,7 +238,7 @@ def format_report_text(rep: DailyReport, show_holding_details: bool = True) -> s
 
 def format_telegram(rep: DailyReport) -> str:
     """推播摘要：提醒與有買點的股票；不含任何持股明細"""
-    lines = [f"📈 StockCouncil {rep.as_of} 盤後訊號（供 {rep.valid_for or '下一個交易日'}）", rep.market_line]
+    lines = [f"📈 StockCouncil {rep.as_of} 盤後訊號（供 {rep.valid_for or '下一個交易日（日期未確認）'}）", rep.market_line]
     lines += [f"⚠️ {w}" for w in rep.warnings]
     if rep.holdings:
         flagged = [c.signal.stock_id for c in rep.holdings if c.alert]

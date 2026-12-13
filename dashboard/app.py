@@ -367,7 +367,7 @@ def render_daily_report() -> None:
         rep = build_daily_report(signals, regime=regime, backtest=backtest, use_llm=use_llm,
                                  holdings=holdings, stops=stops, holdings_note=holdings_note)
 
-    st.caption(f"{rep.as_of} 盤後，供 {rep.valid_for or '下一個交易日'} 參考｜{rep.market_line}")
+    st.caption(f"{rep.as_of} 盤後，供 {rep.valid_for or '下一個交易日（日期未確認）'} 參考｜{rep.market_line}")
     if rep.backtest_headline:
         st.markdown(f"**回測**：{rep.backtest_headline}")
     for w in rep.warnings:

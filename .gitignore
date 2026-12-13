@@ -14,3 +14,6 @@ portfolio/*
 
 # 選股範圍的個人設定（設定介面存的）
 data/universe_settings.json
+
+# 證交所休市日（python main.py holidays 下載）
+data/tw_holidays.json
