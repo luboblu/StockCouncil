@@ -42,8 +42,19 @@ class StockCard:
         """持股警示：收盤低於警戒價，或狀態偏空"""
         if not self.is_holding:
             return False
-        below = self.stop is not None and self.stop.price is not None and self.signal.close < self.stop.price
-        return below or self.signal.stance == "bearish"
+        return bool(self.alert_reasons)
+
+    @property
+    def alert_reasons(self) -> list[str]:
+        """警示原因（短詞，推播也用；不含股數、成本）"""
+        if not self.is_holding:
+            return []
+        out = []
+        if self.stop is not None and self.stop.price is not None and self.signal.close < self.stop.price:
+            out.append("收盤跌破警戒價")
+        if self.signal.stance == "bearish":
+            out.append("訊號轉為偏空")
+        return out
 
 
 @dataclass
@@ -177,6 +188,8 @@ def holding_lines(c: StockCard, show_details: bool = True) -> list[str]:
         lines.append(f"・🔔 收盤 {s.close:g} 低於{stop.label}（{s.date} 資料；依收盤確認的規則，隔天開盤出場）")
     else:
         lines.append(f"・{stop.label}")
+    if s.stance == "bearish":
+        lines.append("・🔔 訊號轉為偏空：短中期走勢轉弱（原因見下方理由），可以考慮減碼或出場")
     if c.alert:
         lines.append("・明天不一定能按這個價位賣出，是否出場由你決定")
     lines.append(f"・參考賣出區間：{_zone(s.sell_zone)}")
@@ -238,9 +251,9 @@ def format_telegram(rep: DailyReport) -> str:
     lines = [f"📈 StockCouncil {rep.as_of} 盤後訊號（供 {rep.valid_for or '下一個交易日（日期未確認）'}）", rep.market_line]
     lines += [f"⚠️ {w}" for w in rep.warnings]
     if rep.holdings:
-        flagged = [c.signal.stock_id for c in rep.holdings if c.alert]
+        flagged = [f"{c.signal.stock_id}（{'、'.join(c.alert_reasons)}）" for c in rep.holdings if c.alert]
         if flagged:
-            lines.append(f"🔔 持股警示：{', '.join(flagged)}（明細請看本機報告）")
+            lines.append(f"🔔 持股警示：{', '.join(flagged)}，明細請看本機報告")
     if rep.featured:
         lines.append("有參考買點：")
         for c in rep.featured:

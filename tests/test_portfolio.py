@@ -136,6 +136,22 @@ def test_holding_card_alert_wording():
     assert "持有 1,060 股，成本 205.6" in text
     assert "收盤 198 低於你設定的警戒價 200（2026-12-11 資料；依收盤確認的規則，隔天開盤出場）" in text
     assert "明天不一定能按這個價位賣出，是否出場由你決定" in text
+    assert "訊號轉為偏空" in text            # 2317 是偏空，卡片要寫出警示原因
+
+
+def test_bearish_holding_above_stop_says_why():
+    # 收盤 198 高於警戒價 150，只因為轉偏空而警示：卡片和推播都要寫出原因
+    rep = holding_report(stop=StopInfo(150.0, "user", None))
+    text = daily.format_report_text(rep)
+    assert "低於你設定的警戒價" not in text
+    assert "🔔 訊號轉為偏空" in text
+    assert "明天不一定能按這個價位賣出" in text
+    assert "持股警示：2317（訊號轉為偏空）" in daily.format_telegram(rep)
+
+
+def test_alert_reasons_both():
+    rep = holding_report()
+    assert rep.holdings[0].alert_reasons == ["收盤跌破警戒價", "訊號轉為偏空"]
 
 
 def test_holding_card_without_stop():
