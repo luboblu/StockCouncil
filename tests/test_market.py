@@ -76,9 +76,11 @@ def test_filter_can_be_turned_off(uptrend, market_down):
 
 
 def test_missing_market_data_is_noted(uptrend):
+    # 預設（使用者 12/30 選擇）：大盤資料不能用時暫停新買點，並註明原因
     s = compute_signal("9999", uptrend, cfg={}, market_df=pd.DataFrame(columns=["date", "close"]))
-    assert s.stance == "bullish"
+    assert s.stance == "neutral" and not s.has_buy_point
     assert any("沒有大盤資料" in n for n in s.notes)
+    assert s.no_buy_reasons[0].startswith("大盤資料不能用")
 
 
 def test_bearish_stocks_unchanged(market_down):
@@ -140,7 +142,8 @@ def test_no_market_data_at_all_still_warns(temp_db):
     signals, regime, _ = daily.collect_signals(["9999"], today=pd.Timestamp(make_price_df([1] * 150)["date"].iloc[-1]))
     assert regime is not None and regime.status == "unavailable"
     rep = daily.build_daily_report(signals, regime=regime, use_llm=False)
-    assert any("沒有大盤資料" in w and "沒有經過大盤檢查" in w for w in rep.warnings)
+    assert any("沒有大盤資料" in w and "暫停新的買點" in w for w in rep.warnings)
+    assert not rep.featured
 
 
 def test_pause_when_market_data_unavailable(uptrend):

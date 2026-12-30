@@ -17,7 +17,7 @@ from stock_agents.config import CONFIG
 
 DEFAULTS = {"enabled": True, "ma_days": 60, "max_stale_days": 3,
             # 大盤資料不能用（沒有、過期、空值或 0）時要不要暫停新的買點；持股警戒照常
-            "pause_when_unavailable": False}
+            "pause_when_unavailable": True}
 
 
 @dataclass

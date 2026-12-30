@@ -81,7 +81,7 @@ signals:
     enabled: true
     ma_days: 60
     max_stale_days: 3
-    pause_when_unavailable: false   # 大盤資料不能用（沒有、過期、空值或 0）時暫停新的買點；持股警戒照常
+    pause_when_unavailable: true    # 大盤資料不能用（沒有、過期、空值或 0）時暫停新的買點；持股警戒照常（使用者 12/30 選擇）
                                     # false：照常列買點，報告註明沒有經過大盤檢查
 
 # 訊號回測（python main.py backtest-signals；只給回測用的虛擬資金規則，不是配置建議）
