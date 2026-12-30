@@ -182,7 +182,7 @@ def cmd_report(stock_ids: list[str], use_llm: bool, with_backtest: bool, send: b
     """每日訊號報告：訊號 + 回測提醒 + 白話理由（一天一次 LLM，失敗退回模板）"""
     from stock_agents.report.daily import build_daily_report, collect_signals, format_report_text, format_telegram
 
-    from stock_agents.portfolio import load_holdings, update_stops
+    from stock_agents.portfolio import load_holdings, snapshot_complete, update_stops
 
     from stock_agents import trading_calendar
 
@@ -191,7 +191,8 @@ def cmd_report(stock_ids: list[str], use_llm: bool, with_backtest: bool, send: b
     holdings, holdings_note = load_holdings()
     stock_ids = list(dict.fromkeys(list(stock_ids) + [h.stock_id for h in holdings]))
     signals, regime, missing = collect_signals(stock_ids)
-    stops = update_stops(holdings, {s.stock_id: s for s in signals}) if holdings else {}
+    stops = (update_stops(holdings, {s.stock_id: s for s in signals})
+             if holdings or snapshot_complete(holdings_note) else {})
     for sid in missing:
         print(f"{sid}：資料庫沒有資料，請先執行 python main.py fetch {sid}")
     if not signals:
@@ -207,7 +208,8 @@ def cmd_report(stock_ids: list[str], use_llm: bool, with_backtest: bool, send: b
         except Exception as e:  # 資料太少等狀況：報告照出，提醒「沒有回測」
             print(f"（回測沒有成功：{e}）")
     rep = build_daily_report(signals, regime=regime, backtest=backtest, use_llm=use_llm,
-                             holdings=holdings, stops=stops, holdings_note=holdings_note)
+                             holdings=holdings, stops=stops, holdings_note=holdings_note,
+                             missing_reasons=getattr(missing, "reasons", None))
     # 排程寫進日誌時（不是終端機）不印股數與成本
     print(format_report_text(rep, show_holding_details=sys.stdout.isatty()))
     if send:
