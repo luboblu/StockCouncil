@@ -30,7 +30,7 @@ from stock_agents.config import CONFIG, PROJECT_ROOT
 
 DEFAULT_GROUPS = ["large_cap", "etf"]
 GROUP_LABELS = {
-    "large_cap": "大型權值股",
+    "large_cap": "大型權值股（自訂示範清單，非官方指數成分）",
     "etf": "大盤型 ETF",
     "mid_cap": "中型股",
     "custom": "自選",
@@ -185,9 +185,56 @@ def load_membership(cfg: Optional[dict] = None) -> Optional[pd.DataFrame]:
 
 
 def is_point_in_time(cfg: Optional[dict] = None) -> bool:
-    """有成分名單檔才算「當時可知」；否則回測結果是探索性"""
+    """有設定成分名單檔（只代表有輸入，不代表完整；完整與否看 membership_coverage）"""
     c = universe_config() if cfg is None else cfg
     return bool(c.get("membership_file"))
+
+
+def members_during(membership: Optional[pd.DataFrame], start, end) -> list[str]:
+    """回測期間內曾經在成分名單裡的代號（含後來被剔除的）"""
+    if membership is None or membership.empty:
+        return []
+    s, e = pd.Timestamp(start), pd.Timestamp(end)
+    rows = membership[(membership["start"] <= e) & (membership["end"].isna() | (membership["end"] >= s))]
+    return list(dict.fromkeys(rows["stock_id"].astype(str)))
+
+
+def membership_coverage(membership: Optional[pd.DataFrame], prices: dict, start, end,
+                        slack_days: int = 10) -> list[str]:
+    """歷史股票池能不能算「當時可知」；回傳問題清單，空清單才可以取消探索性
+
+    dots 在 #17 的複查：有檔案不代表名單完整、行情也載入了。
+    """
+    if membership is None:
+        return ["沒有歷史成分名單"]
+    if membership.empty:
+        return ["成分名單是空的"]
+    s, e = pd.Timestamp(start), pd.Timestamp(end)
+    active = membership[(membership["start"] <= e) & (membership["end"].isna() | (membership["end"] >= s))]
+    if active.empty:
+        return ["成分名單在回測期間內沒有任何股票"]
+    first = membership["start"].min()
+    problems = []
+    if first > s + pd.Timedelta(days=slack_days):
+        problems.append(f"成分名單從 {first.date()} 才開始，回測從 {s.date()} 開始")
+    missing, short = [], []
+    for sid, rows in active.groupby(active["stock_id"].astype(str)):
+        p = prices.get(sid)
+        if p is None or p.empty:
+            missing.append(sid)
+            continue
+        dates = pd.to_datetime(p["date"])
+        for _, r in rows.iterrows():
+            need_s = max(s, r["start"])
+            need_e = min(e, r["end"]) if pd.notna(r["end"]) else e
+            if dates.min() > need_s + pd.Timedelta(days=slack_days) or dates.max() < need_e - pd.Timedelta(days=slack_days):
+                short.append(sid)
+                break
+    if missing:
+        problems.append(f"名單上的股票缺行情：{', '.join(missing[:10])}{'…' if len(missing) > 10 else ''}")
+    if short:
+        problems.append(f"名單上的股票行情不完整：{', '.join(short[:10])}{'…' if len(short) > 10 else ''}")
+    return problems
 
 
 def eligible_on(
