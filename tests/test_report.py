@@ -244,3 +244,37 @@ def test_stop_rule_same_on_every_interface():
     assert "收盤確認" in signal_backtest.__doc__
     guide = (Path(__file__).resolve().parents[1] / "docs" / "BEGINNER_GUIDE.md").read_text(encoding="utf-8")
     assert "收盤跌破停損" in guide and "盤中跌破但收盤站回" in guide
+
+
+# ---------------------------------------------------------------- AI 理由只能改寫規則（dots 在 #19 的複查）
+
+def neutral_by_market():
+    import dataclasses
+
+    s = dataclasses.replace(bull(), stance="neutral", buy_zone=None,
+                            no_buy_reasons=["大盤偏空（加權指數低於 60 日均線），偏多降為中性"])
+    return s
+
+
+@pytest.mark.parametrize("sig,text", [
+    (bull(), "停損看 418 元"),            # 418 是收盤，不是停損 392
+    (bull(), "目標價 412 元"),            # 412 是買進上緣
+    (neutral_by_market(), "看多，可以買進"),
+])
+def test_wrong_price_or_action_falls_back_to_template(sig, text):
+    llm.set_backend(FakeBackend({sig.stock_id: text}))
+    exp = explain.explain([sig])
+    assert exp.sources[sig.stock_id] == "template"
+    assert exp.texts[sig.stock_id] == explain.template_reason(sig)
+
+
+def test_plain_rule_rewrite_is_kept():
+    llm.set_backend(FakeBackend({"2308": "站上 20 日均線"}))
+    exp = explain.explain([bull()])
+    assert exp.sources["2308"] == "llm" and exp.texts["2308"] == "站上 20 日均線"
+
+
+def test_llm_input_has_no_prices():
+    sent = explain.llm_input([bull()])
+    for price in ("412", "405", "392", "445", "455"):
+        assert price not in sent
