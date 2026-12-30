@@ -2,10 +2,12 @@
 
 - 送進 LLM 的欄位採白名單（WHITELIST）：只有寫理由需要的訊號數字與規則說明，
   不含股數、成本、帳號或任何持股資料
-- LLM 只負責「為什麼」這一句話；價位、方向都由程式算，LLM 不能改
-- 以下任一情況，該檔理由改用模板句：
+- LLM 只負責把已觸發的規則改寫成白話；價位、方向、要不要買賣都由程式固定呈現，
+  所以送進去的資料不含任何價位（收盤、買賣區間、停損都不給）
+- 以下任一情況，該檔理由改用模板句（dots 在 #19 的複查）：
   LLM 失敗或逾時、沒寫到這檔、太長、用了保證性字眼、
-  寫出輸入裡沒有的數字（可能是自己編的價位）、方向和程式判斷相反
+  寫出規則文字裡沒有的數字（可能是自己編的價位）、方向和程式判斷相反、
+  中性卻寫出看多或看空、寫了操作或價位字眼（買進、賣出、停損、目標價、元⋯）
 """
 from __future__ import annotations
 
@@ -19,21 +21,25 @@ from pydantic import BaseModel, Field
 from stock_agents.config import CONFIG
 
 # 送進 LLM 的欄位（白名單）；新增欄位前先確認不含個人或持股資料
-WHITELIST = ("stock_id", "name", "stance", "score", "close", "buy_zone", "sell_zone",
-             "stop_loss", "rules", "no_buy_reasons")
+WHITELIST = ("stock_id", "name", "stance", "score", "rules", "no_buy_reasons")
 
 MAX_LEN = 60
 BANNED = ("一定", "保證", "穩賺", "必漲", "必跌", "必定", "絕對", "包賺", "沒有風險", "零風險", "無風險", "百分之百", "100%")
 BULL_WORDS = ("偏多", "看多", "看漲", "上漲機會大")
 BEAR_WORDS = ("偏空", "看空", "看跌", "下跌機會大")
 NUM_RE = re.compile(r"\d+(?:\.\d+)?")
+# 操作與價位由程式顯示；理由裡出現就退回模板
+ACTION_WORDS = ("買進", "買入", "賣出", "賣掉", "可以買", "可以賣", "進場", "出場", "停損", "停利", "目標價",
+                "目標", "價位", "加碼", "減碼", "布局", "佈局", "元")
+STRONG_WORDS = BULL_WORDS + BEAR_WORDS
 
 SYSTEM = """你是台股新手的助理。使用者會給你一份 JSON，每一筆是一檔股票今天由程式算好的訊號。
 請為每一檔寫一句白話理由（繁體中文，40 字以內），說明「為什麼是這個狀態」。
 規則：
-1. 只能根據 rules 與 no_buy_reasons 裡的內容寫，不要加入新的消息或數字。
-2. 不要寫任何價位或百分比；價位由程式另外顯示。
-3. 不要改變 stance（偏多／中性／偏空），也不要暗示相反方向。
+1. 只能改寫 rules 與 no_buy_reasons 裡的內容，不要加入新的消息或數字。
+2. 不要寫任何價位、金額或百分比，也不要寫買進、賣出、停損、目標價、加碼、減碼等操作建議；
+   價位和操作提示由程式另外顯示。
+3. 不要改變 stance（偏多／中性／偏空），也不要暗示相反方向；中性就不要寫看多或看空。
 4. 不要用保證性的字眼，例如「一定」「保證」「穩賺」「必漲」。
 5. 用新手聽得懂的話，例如「站上月線」可以說成「股價在近一個月的平均成本之上」。
 每一檔都要回覆，stock_id 照抄。"""
@@ -67,11 +73,7 @@ def llm_item(sig, name: str = "") -> dict:
         "name": name,
         "stance": sig.stance_label,
         "score": sig.score,
-        "close": sig.close,
-        "buy_zone": list(sig.buy_zone) if sig.buy_zone else None,
-        "sell_zone": list(sig.sell_zone) if sig.sell_zone else None,
-        "stop_loss": sig.stop_loss,
-        "rules": [r.reason for r in sig.rules],
+        "rules": [r.reason for r in sig.rules if r.points != 0],
         "no_buy_reasons": list(sig.no_buy_reasons),
     }
     assert tuple(item) == WHITELIST
@@ -113,10 +115,17 @@ def check_reason(sig, text: str, name: str = "") -> Optional[str]:
         return "方向和程式判斷相反"
     if sig.stance == "bearish" and any(w in t for w in BULL_WORDS):
         return "方向和程式判斷相反"
-    allowed = {float(x) for x in NUM_RE.findall(json.dumps(llm_item(sig, name), ensure_ascii=False))}
+    if sig.stance not in ("bullish", "bearish") and any(w in t for w in STRONG_WORDS):
+        return "方向和程式判斷相反（中性不能寫看多或看空）"
+    # 數字只能來自規則文字（例如「20 日均線」），不能來自價位；送進去的資料本來就沒有價位
+    item = llm_item(sig, name)
+    allowed = {float(x) for x in NUM_RE.findall(json.dumps(item["rules"] + item["no_buy_reasons"], ensure_ascii=False))}
     for x in NUM_RE.findall(t):
         if float(x) not in allowed:
-            return f"出現輸入裡沒有的數字 {x}"
+            return f"出現規則裡沒有的數字 {x}"
+    for w in ACTION_WORDS:
+        if w in t:
+            return f"寫了操作或價位字眼「{w}」"
     return None
 
 
