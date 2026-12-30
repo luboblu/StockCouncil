@@ -101,3 +101,53 @@ def test_signal_command_shows_market(temp_db, random_walk_price, capsys, monkeyp
     main.main()
     out = capsys.readouterr().out
     assert out.startswith("大盤：偏空")
+
+
+# ---------------------------------------------------------------- 狀態與資料品質（dots 在 #16 的複查）
+
+@pytest.mark.parametrize("bad", [float("nan"), 0.0])
+def test_invalid_last_close_is_not_a_regime(market_up, bad):
+    df = market_up.tail(60).copy()
+    df.loc[df.index[-1], "close"] = bad
+    r = market_regime(df, df["date"].iloc[-1], {})
+    assert r.bearish is None and r.status == "unavailable"
+    assert "空值或 0" in r.reason and "nan" not in r.label.lower()
+
+
+def test_disabled_filter_report_does_not_claim_all_blocked(uptrend, market_down):
+    from tests.test_report import backtest
+
+    from stock_agents.report import daily
+
+    sig = compute_signal("9999", uptrend, cfg={"market_filter": {"enabled": False}}, market_df=market_down)
+    assert sig.has_buy_point
+    regime = market_regime(market_down, market_down["date"].iloc[-1], {"enabled": False})
+    assert regime.status == "disabled" and regime.label == "濾網未啟用"
+    rep = daily.build_daily_report([sig], regime=regime, backtest=backtest(beat=True), use_llm=False)
+    for text in (daily.format_report_text(rep), daily.format_telegram(rep)):
+        assert "不列任何買點" not in text
+        assert "大盤濾網沒有啟用" in text
+    assert rep.featured
+
+
+def test_no_market_data_at_all_still_warns(temp_db):
+    from tests.conftest import make_price_df
+
+    from stock_agents.db import database
+    from stock_agents.report import daily
+
+    database.save_dataframe(make_price_df(100 * 1.004 ** np.arange(150), stock_id="9999"), "daily_price", "9999")
+    signals, regime, _ = daily.collect_signals(["9999"], today=pd.Timestamp(make_price_df([1] * 150)["date"].iloc[-1]))
+    assert regime is not None and regime.status == "unavailable"
+    rep = daily.build_daily_report(signals, regime=regime, use_llm=False)
+    assert any("沒有大盤資料" in w and "沒有經過大盤檢查" in w for w in rep.warnings)
+
+
+def test_pause_when_market_data_unavailable(uptrend):
+    empty = pd.DataFrame(columns=["date", "close"])
+    keep = compute_signal("9999", uptrend, cfg={"market_filter": {"pause_when_unavailable": False}}, market_df=empty)
+    pause = compute_signal("9999", uptrend, cfg={"market_filter": {"pause_when_unavailable": True}}, market_df=empty)
+    assert keep.stance == "bullish" and keep.has_buy_point
+    assert pause.stance == "neutral" and not pause.has_buy_point
+    assert pause.no_buy_reasons[0].startswith("大盤資料不能用")
+    assert pause.stop_loss is not None                 # 持股的停損參考照常

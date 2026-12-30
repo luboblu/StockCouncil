@@ -116,9 +116,15 @@ def build_warnings(backtest=None, regime=None, explanations: Optional[Explanatio
         from stock_agents.backtest.signal_backtest import verdict_lines
 
         w.extend(verdict_lines(backtest))   # 和 CLI 共用：只有可判定時才講贏或沒贏 0050
-    if regime is not None and regime.bearish is None:
+    status = getattr(regime, "status", None) if regime is not None else None
+    if status == "disabled":
         w.append(regime.reason)
-    elif regime is not None and regime.bearish:
+    elif status == "unavailable":
+        from stock_agents.signals.market import market_config
+
+        pause = market_config().get("pause_when_unavailable")
+        w.append(regime.reason + ("，暫停新的買點" if pause else "，買點照常列出、沒有經過大盤檢查"))
+    elif status == "applied" and regime.bearish:
         w.append(f"大盤偏空（{regime.reason}），今天不列任何買點")
     if n_featured == 0:
         w.append("今天沒有符合條件的參考買點，觀望也是一種選擇")
@@ -186,7 +192,8 @@ def build_daily_report(signals: list, regime=None, backtest=None, names: Optiona
     if regime is None:
         market_line = "大盤：沒有資料，未套用大盤濾網"
     else:
-        market_line = f"大盤：{regime.label}（{regime.reason}）"
+        when = f"，{regime.date} 資料" if regime.date and as_of and regime.date != as_of else ""
+        market_line = f"大盤：{regime.label}（{regime.reason}{when}）"
     return DailyReport(
         as_of=as_of,
         valid_for=valid,
@@ -350,8 +357,11 @@ def collect_signals(stock_ids: list, today=None):
 
     if today is None:
         today = pd.Timestamp.now(tz="Asia/Taipei").tz_localize(None).normalize()
+    from stock_agents.signals.market import market_config
+
     market = load("market_index", "TAIEX")
-    regime = market_regime(market, today) if not market.empty else None
+    # 沒有大盤資料也要算出「沒有資料、未套用」的狀態，不能直接變成 None（報告會少一條提醒）
+    regime = market_regime(market, today, market_config())
     from stock_agents.data.indicators import valid_bars
 
     signals, missing = [], MissingList()
@@ -363,7 +373,7 @@ def collect_signals(stock_ids: list, today=None):
                 reasons[sid] = "本機沒有這檔的 K 線" if price.empty else "只有 0 元或空白的報價"
             continue
         signals.append(compute_signal(sid, compute_indicators(price), chips_df=load("institutional_investors", sid),
-                                      today=today, market_df=market if not market.empty else None,
+                                      today=today, market_df=market,
                                       etf=is_etf(sid)))
     missing.reasons = reasons
     return signals, regime, missing
