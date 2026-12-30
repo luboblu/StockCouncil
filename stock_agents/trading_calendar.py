@@ -58,9 +58,11 @@ def load_holidays() -> dict[int, set[date]]:
         return {}
     try:
         raw = json.loads(p.read_text(encoding="utf-8"))
-        return {int(y): {_to_date(d) for d in ds} for y, ds in (raw.get("years") or {}).items()}
+        years = {int(y): {_to_date(d) for d in ds} for y, ds in (raw.get("years") or {}).items()}
     except (ValueError, OSError, TypeError):
         return {}
+    # 既有快取也要核對：存在 2027 底下的日期必須都是 2027 年，否則當作那年沒有日曆
+    return {y: ds for y, ds in years.items() if ds and all(d.year == y for d in ds)}
 
 
 def known_years() -> list[int]:
@@ -174,6 +176,21 @@ def save_year(year: int, holidays: Iterable, source: str = "TWSE") -> Path:
     return p
 
 
+def check_year(payload: dict, holidays: set, year: int) -> None:
+    """證交所回傳的年份要和查詢的一致（dots：查 115 年可能拿到 116 年的表）"""
+    q = str(payload.get("queryYear") or "").strip()
+    if q:
+        m = re.search(r"\d+", q)
+        got = int(m.group()) if m else None
+        if got is not None and got < 1000:
+            got += 1911
+        if got != year:
+            raise ValueError(f"查 {year} 年，證交所回傳的是 {q} 年的表")
+    wrong = sorted(d for d in holidays if d.year != year)
+    if wrong:
+        raise ValueError(f"查 {year} 年，回傳裡有 {wrong[0]} 等其他年份的日期")
+
+
 def fetch_year(year: int, timeout: int = 15) -> set[date]:
     import requests
 
@@ -185,6 +202,7 @@ def fetch_year(year: int, timeout: int = 15) -> set[date]:
     hol = parse_twse(payload)
     if not hol:
         raise ValueError("證交所回傳沒有休市日，格式可能變了")
+    check_year(payload, hol, year)
     return hol
 
 
@@ -199,3 +217,14 @@ def ensure_years(years: Iterable[int]) -> list[str]:
         except Exception as e:  # 網路不通或格式變了：報告照出，有效日標「未確認」
             msgs.append(f"沒有取得 {y} 年台股休市日（{e}），訊號有效日會標「未確認」")
     return msgs
+
+
+def years_needed(today=None) -> list[int]:
+    """報告要用的年份：今年，12 月再加明年（跨年那幾天才算得出下一個交易日）"""
+    today = _to_date(today) if today is not None else date.today()
+    return [today.year] + ([today.year + 1] if today.month == 12 else [])
+
+
+def prepare(today=None) -> list[str]:
+    """CLI 和網頁共用：產報告前先準備好需要的年份"""
+    return ensure_years(years_needed(today))

@@ -123,3 +123,81 @@ def test_reward_risk_boundary_in_signal():
     above = compute_signal("9999", df, cfg={"min_reward_risk": raw + 1e-6})
     assert not above.has_buy_point                          # 差一點點也不通過
     assert any(f"約 {raw:.2f}" in r for r in above.no_buy_reasons)
+
+
+# ---------------------------------------------------------------- 年份核對（dots 12/25 與 Slack 12/26 第 1 點）
+
+def payload_for(roc, rows):
+    return {"stat": "ok", "queryYear": str(roc), "data": rows}
+
+
+def test_fetch_rejects_wrong_query_year(monkeypatch):
+    # 查 2026（115 年）卻拿到 116 年的表：不能存成 2026
+    wrong = payload_for(116, [["2027-01-01", "開國紀念日", ""]])
+    with pytest.raises(ValueError, match="2026"):
+        cal.check_year(wrong, cal.parse_twse(wrong), 2026)
+
+
+def test_fetch_rejects_dates_from_other_year():
+    mixed = {"stat": "ok", "data": [["2026-12-25", "行憲紀念日", ""], ["2027-01-01", "開國紀念日", ""]]}
+    with pytest.raises(ValueError, match="其他年份"):
+        cal.check_year(mixed, cal.parse_twse(mixed), 2026)
+    ok = payload_for(115, [["2026-12-25", "行憲紀念日", ""]])
+    cal.check_year(ok, cal.parse_twse(ok), 2026)        # 正確的不報錯
+
+
+def test_cached_year_with_wrong_dates_is_ignored(tmp_path, monkeypatch):
+    cal.set_override(None)
+    f = tmp_path / "hol.json"
+    monkeypatch.setattr(cal, "holiday_path", lambda: f)
+    f.write_text(json.dumps({"years": {"2026": ["2027-01-01"], "2027": ["2027-01-01"]}}), encoding="utf-8")
+    assert cal.known_years() == [2027]
+    assert cal.is_trading_day("2026-12-28") is None       # 2026 當作不知道，不猜平日
+
+
+def test_ensure_years_does_not_save_wrong_year(tmp_path, monkeypatch):
+    cal.set_override(None)
+    monkeypatch.setattr(cal, "holiday_path", lambda: tmp_path / "hol.json")
+
+    class Resp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return payload_for(116, [["2027-01-01", "開國紀念日", ""]])
+
+    import requests
+    monkeypatch.setattr(requests, "get", lambda *a, **k: Resp())
+    msgs = cal.ensure_years([2026])
+    assert "未確認" in msgs[0] and cal.known_years() == []
+
+
+def test_year_end_needs_next_year_calendar():
+    assert cal.years_needed("2026-12-31") == [2026, 2027]
+    assert cal.years_needed("2026-06-01") == [2026]
+    cal.set_override({2026: ["2026-12-25"], 2027: ["2027-01-01"]})
+    assert cal.next_trading_day("2026-12-31") == date(2027, 1, 4)
+    cal.set_override({2026: ["2026-12-25"]})
+    assert cal.next_trading_day("2026-12-31") is None    # 沒有 2027 日曆：不猜
+
+
+def test_settlement_only_days_are_not_trading_days():
+    # 116 年春節前 02/02、02/03 只辦理結算交割，不是交易日
+    p = payload_for(116, [["2027-02-02", "農曆春節前只辦理結算交割作業", ""],
+                          ["2027-02-03", "農曆春節前只辦理結算交割作業", ""],
+                          ["2027-02-04", "農曆除夕前一日", "放假"]])
+    hol = cal.parse_twse(p)
+    cal.set_override({2027: hol})
+    assert cal.next_trading_day("2027-02-01") == date(2027, 2, 5)
+
+
+def test_dashboard_and_cli_share_calendar_prep():
+    # 網頁需要 streamlit／plotly，測試環境不一定有，所以直接讀原始碼
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    for f, func in (("main.py", "def cmd_report"), ("dashboard/app.py", "def render_daily_report")):
+        src = (root / f).read_text(encoding="utf-8")
+        body = src[src.index(func):]
+        body = body[: body.index("\ndef ", 1)]
+        assert "trading_calendar.prepare()" in body, f

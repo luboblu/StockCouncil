@@ -184,13 +184,9 @@ def cmd_report(stock_ids: list[str], use_llm: bool, with_backtest: bool, send: b
 
     from stock_agents.portfolio import load_holdings, update_stops
 
-    from datetime import date
-
     from stock_agents import trading_calendar
 
-    today = date.today()
-    years = [today.year] + ([today.year + 1] if today.month == 12 else [])
-    for m in trading_calendar.ensure_years(years):
+    for m in trading_calendar.prepare():
         print(m)
     holdings, holdings_note = load_holdings()
     stock_ids = list(dict.fromkeys(list(stock_ids) + [h.stock_id for h in holdings]))

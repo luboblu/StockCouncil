@@ -347,6 +347,10 @@ def render_daily_report() -> None:
     if not st.button("產生今日報告", type="primary"):
         st.info("按「產生今日報告」。資料請先用 python main.py fetch --all 更新")
         return
+    from stock_agents import trading_calendar
+
+    for m in trading_calendar.prepare():   # 和 CLI 一樣，12 月先準備明年日曆
+        st.caption(m)
     holdings, holdings_note = load_holdings()
     held = [h.stock_id for h in holdings]
     universe_ids = [m.stock_id for m in members()]
