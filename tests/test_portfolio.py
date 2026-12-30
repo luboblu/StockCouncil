@@ -136,27 +136,77 @@ def test_holding_card_alert_wording():
     assert "持有 1,060 股，成本 205.6" in text
     assert "收盤 198 低於你設定的警戒價 200（2026-12-11 資料；依收盤確認的規則，隔天開盤出場）" in text
     assert "明天不一定能按這個價位賣出，是否出場由你決定" in text
-    assert "訊號轉為偏空" in text            # 2317 是偏空，卡片要寫出警示原因
+    assert "目前評分偏空" in text and "轉為偏空" not in text
 
 
-def test_bearish_holding_above_stop_says_why():
-    # 收盤 198 高於警戒價 150，只因為轉偏空而警示：卡片和推播都要寫出原因
+def test_bearish_only_holding_has_no_price_hint():
+    # 收盤 198 高於警戒價 150：只因為目前評分偏空而警示，不能寫「按這個價位賣出」（dots 12/18 第 1 點）
     rep = holding_report(stop=StopInfo(150.0, "user", None))
     text = daily.format_report_text(rep)
     assert "低於你設定的警戒價" not in text
-    assert "🔔 訊號轉為偏空" in text
-    assert "明天不一定能按這個價位賣出" in text
-    assert "持股警示：2317（訊號轉為偏空）" in daily.format_telegram(rep)
+    assert "你設定的警戒價 150，未觸發價格警示" in text
+    assert "🔔 目前評分偏空" in text
+    assert "明天不一定能按這個價位賣出" not in text
+    tg = daily.format_telegram(rep)
+    assert "持股警示：2317（目前評分偏空）" in tg
+    assert "1060" not in tg and "205.6" not in tg
+
+
+def test_bearish_two_days_in_a_row_same_wording():
+    first = daily.format_report_text(holding_report(stop=StopInfo(150.0, "user", None)))
+    second = daily.format_report_text(holding_report(stop=StopInfo(150.0, "user", None)))
+    assert "轉為" not in first and "轉為" not in second
 
 
 def test_alert_reasons_both():
     rep = holding_report()
-    assert rep.holdings[0].alert_reasons == ["收盤跌破警戒價", "訊號轉為偏空"]
+    assert rep.holdings[0].alert_reasons == ["收盤跌破警戒價", "目前評分偏空"]
 
 
 def test_holding_card_without_stop():
     text = daily.format_report_text(holding_report(stop=StopInfo(None, "none", None)))
-    assert "未設定停損" in text
+    assert "未設定警戒價" in text
+    assert "明天不一定能按這個價位賣出" not in text
+
+
+def test_stale_holding_is_not_a_current_alert():
+    # 報告是 12/18 的；持股 2317 的行情停在 12/14：不能當成本期警示（dots 12/18 第 2 點）
+    import dataclasses
+
+    fresh = bull("2308", date="2026-12-18")
+    old = dataclasses.replace(bear("2317"), date="2026-12-14")
+    rep = daily.build_daily_report([fresh, old], holdings=[HOLD], stops={"2317": StopInfo(200.0, "user", None)},
+                                   backtest=backtest(beat=True), use_llm=False)
+    c = rep.holdings[0]
+    assert c.stale and not c.alert
+    text = daily.format_report_text(rep)
+    assert "行情停在 2026-12-14，最新狀態未確認" in text
+    assert "不是今天的警示" in text
+    assert "隔天開盤出場" not in text.split("【有參考買點】")[0]
+    tg = daily.format_telegram(rep)
+    assert "持股警示" not in tg and "1 檔持股因缺資料或行情過期沒有檢查" in tg
+
+
+def test_holding_without_prices_is_listed_unchecked():
+    # 持股 A（2317）有行情且警示，B（2454）完全沒有 K 線（dots 12/24）
+    b = Holding("2454", 300, 1200.0, "聯發科")
+    rep = daily.build_daily_report([bull(), bear("2317")], holdings=[HOLD, b],
+                                   stops={"2317": StopInfo(200.0, "user", None)},
+                                   backtest=backtest(beat=True), use_llm=False,
+                                   missing_reasons={"2454": "讀取資料庫失敗：OperationalError"})
+    text = daily.format_report_text(rep)
+    assert "2454 聯發科｜缺行情，未檢查警戒價（讀取資料庫失敗：OperationalError）" in text
+    tg = daily.format_telegram(rep)
+    assert "持股警示：2317" in tg
+    assert "1 檔持股因缺資料或行情過期沒有檢查" in tg
+    for secret in ("2454", "300", "1200"):
+        assert secret not in tg
+
+
+def test_all_holdings_without_prices():
+    rep = daily.build_daily_report([bull()], holdings=[HOLD], backtest=backtest(beat=True), use_llm=False)
+    assert [u.holding.stock_id for u in rep.unchecked] == ["2317"]
+    assert "1 檔持股因缺資料或行情過期沒有檢查" in daily.format_telegram(rep)
 
 
 def test_holdings_kept_out_of_llm_telegram_and_logs():
@@ -194,3 +244,101 @@ def test_report_cli_with_fake_export(temp_db, tmp_path, capsys, monkeypatch):
     assert "4321" not in out and "4,321" not in out and "98.76" not in out   # capsys 不是終端機 = 日誌
     main.cmd_portfolio()
     assert "2317：4,321 股，成本 98.76" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- 匯入快照與成本合併（dots 在 #21 的複查）
+
+def write_export(folder, text):
+    folder.mkdir(exist_ok=True)
+    (folder / "export.csv").write_text(text, encoding="utf-8")
+
+
+def run_report(main, capsys):
+    main.cmd_report(["1101"], use_llm=False, with_backtest=False, send=False)
+    return capsys.readouterr().out
+
+
+def stored_stops():
+    import sqlite3
+
+    conn = sqlite3.connect(portfolio._db_path())
+    try:
+        return {r[0]: r[1] for r in conn.execute("SELECT stock_id, baseline FROM holding_stops")}
+    finally:
+        conn.close()
+
+
+def report_env(temp_db, tmp_path, monkeypatch):
+    import main
+    from stock_agents.db import database
+    from tests.conftest import make_price_df
+
+    rng = np.random.default_rng(11)
+    closes = 100 * np.cumprod(1 + rng.normal(0.0, 0.015, 200))
+    database.save_dataframe(make_price_df(closes, stock_id="1101", volume=2_000_000), "daily_price", "1101")
+    folder = tmp_path / "pf"
+    monkeypatch.setitem(main.CONFIG, "portfolio", {"folder": str(folder)})
+    return main, folder
+
+
+def test_empty_snapshot_clears_old_stop_then_new_one_recorded(temp_db, tmp_path, capsys, monkeypatch):
+    main, folder = report_env(temp_db, tmp_path, monkeypatch)
+    portfolio.update_stops([Holding("2317", 1000)], {"2317": sig("2317", 170)})
+    assert stored_stops() == {"2317": 170}
+    write_export(folder, "股票代號,庫存股數,成本均價\n")          # 確認全部賣光的空庫存
+    run_report(main, capsys)
+    assert stored_stops() == {}
+    got = portfolio.update_stops([Holding("2317", 1000)], {"2317": sig("2317", 160)})   # 同代號買回
+    assert got["2317"].price == 160
+
+
+def test_partial_or_failed_import_keeps_old_stop(temp_db, tmp_path, capsys, monkeypatch):
+    main, folder = report_env(temp_db, tmp_path, monkeypatch)
+    portfolio.update_stops([Holding("2317", 1000)], {"2317": sig("2317", 170)})
+    write_export(folder, "股票代號,庫存股數,成本均價\n2317,讀不懂,100\n")
+    out = run_report(main, capsys)
+    assert stored_stops() == {"2317": 170} and "讀不懂" in out
+    (folder / "export.csv").unlink()                                 # 沒有檔案
+    run_report(main, capsys)
+    assert stored_stops() == {"2317": 170}
+
+
+@pytest.mark.parametrize("rows", [["2317,100,100", "2317,900,"], ["2317,900,", "2317,100,100"]])
+def test_cost_incomplete_regardless_of_order(tmp_path, rows):
+    write_export(tmp_path, "股票代號,庫存股數,成本均價\n" + "\n".join(rows) + "\n")
+    [h] = portfolio.read_export(tmp_path / "export.csv")
+    assert h.shares == 1000 and h.cost is None and h.cost_incomplete
+    assert daily.cost_text(h) == "，成本資料不完整"
+
+
+def test_cost_weighted_average_same_in_any_order(tmp_path):
+    rows = ["2317,100,101.11", "2317,250,99.99", "2317,650,100.55"]
+    costs = []
+    for order in (rows, rows[::-1], [rows[1], rows[2], rows[0]]):
+        write_export(tmp_path, "股票代號,庫存股數,成本均價\n" + "\n".join(order) + "\n")
+        [h] = portfolio.read_export(tmp_path / "export.csv")
+        costs.append(h.cost)
+    assert len(set(costs)) == 1
+    assert costs[0] == round((100 * 101.11 + 250 * 99.99 + 650 * 100.55) / 1000, 2)
+
+
+def test_collect_signals_tells_read_failure_from_no_data(temp_db, monkeypatch):
+    from stock_agents.db import database
+    from tests.conftest import make_price_df
+
+    rng = np.random.default_rng(3)
+    database.save_dataframe(make_price_df(100 * np.cumprod(1 + rng.normal(0, 0.01, 120)), stock_id="1101"),
+                            "daily_price", "1101")
+    real = database.load_dataframe
+
+    def flaky(table, sid):
+        if sid == "2454":
+            raise RuntimeError("disk I/O error")
+        return real(table, sid)
+
+    monkeypatch.setattr(database, "load_dataframe", flaky)
+    signals, _, missing = daily.collect_signals(["1101", "2317", "2454"], today="2026-12-18")
+    assert [s.stock_id for s in signals] == ["1101"]
+    assert missing == ["2317", "2454"]
+    assert missing.reasons["2317"] == "本機沒有這檔的 K 線"
+    assert missing.reasons["2454"].startswith("讀取資料庫失敗")
