@@ -663,6 +663,7 @@ def run_signal_backtest(
     cfg: Optional[dict] = None,
     signal_cfg: Optional[dict] = None,
     splits: Optional[dict] = None,
+    subset_note: Optional[str] = None,
 ) -> SignalBacktestReport:
     """prices：{股票代號: FinMind 日K}；dividends：{股票代號: 配息資料}，None 表示沒抓配息；
     splits：{股票代號: 分割資料}，None 表示沒有分割資料（改用開盤跳空檢查）"""
@@ -747,23 +748,34 @@ def run_signal_backtest(
     if splits is None:
         notes_split.append("沒有分割資料，改用開盤跳空檢查有沒有漏掉的分割或減資")
 
-    if exploratory is None:
-        from stock_agents.universe import is_point_in_time
+    from stock_agents.universe import membership_coverage
 
-        exploratory = membership is None and not is_point_in_time()
     notes = notes_split
+    coverage = membership_coverage(membership, prices, all_dates[0], all_dates[-1])
+    if membership is not None and coverage:
+        exploratory = True          # 名單不完整或行情沒載入：不論呼叫端怎麼說都算探索性
+    elif exploratory is None:
+        exploratory = bool(coverage)
+    if subset_note:
+        exploratory = True
+        notes.append(subset_note)
     if exploratory:
-        notes.append("股票池用的是現在的名單，沒有還原當時的成分股，結果偏樂觀，只能當探索參考")
+        why = "；".join(coverage) if membership is not None and coverage else "股票池用的是現在的名單，沒有還原當時的成分股"
+        notes.append(f"{why}，結果偏樂觀，只能當探索參考")
     return SignalBacktestReport(results[0], results[1], sorted(stocks), comparable, comp_notes,
                                 exploratory, notes)
 
 
 # ---------------------------------------------------------------- 從資料庫跑
 
-def backtest_from_db(stock_ids: list, months: Optional[int] = None):
-    """從 SQLite 讀日K、法人、大盤、配息後回測；回傳 (報告或 None, 要顯示的訊息)"""
+def backtest_from_db(stock_ids: list, months: Optional[int] = None, subset: bool = False):
+    """從 SQLite 讀日K、法人、大盤、配息後回測；回傳 (報告或 None, 要顯示的訊息)
+
+    有成分名單時，先依名單找出期間內曾經入選的代號再載入行情（含已被剔除的舊成分股），
+    不是從現在的清單裡挑。subset=True 表示使用者只指定了幾檔，結果只代表這幾檔、算探索性。
+    """
     from stock_agents.db import database
-    from stock_agents.universe import is_etf, load_membership
+    from stock_agents.universe import is_etf, load_membership, members_during
 
     cfg = backtest_config()
     bench_id = str(cfg["benchmark"])
@@ -776,40 +788,57 @@ def backtest_from_db(stock_ids: list, months: Optional[int] = None):
             return None
 
     prices, chips, divs, splits = {}, {}, {}, {}
-    div_table_ok = split_table_ok = True
-    for sid in dict.fromkeys(list(stock_ids) + [bench_id]):
+    state = {"div_ok": True, "split_ok": True}
+
+    def load_stock(sid: str) -> None:
         price = load("daily_price", sid)
         if price is None or price.empty:
             messages.append(f"{sid}：資料庫沒有日K，略過（先執行 python main.py fetch {sid}）")
-            continue
+            return
         prices[sid] = price
         chips[sid] = load("institutional_investors", sid)
         d = load("dividend_result", sid)
         if d is None:
-            div_table_ok = False
+            state["div_ok"] = False
         divs[sid] = d
         sp = load("split_price", sid)
         if sp is None:
-            split_table_ok = False
+            state["split_ok"] = False
         splits[sid] = sp
-    targets = {sid: p for sid, p in prices.items() if sid in stock_ids}
-    if not targets:
+
+    for sid in dict.fromkeys(list(stock_ids) + [bench_id]):
+        load_stock(sid)
+    if not any(sid in prices for sid in stock_ids):
         messages.append("指定的股票都沒有日K資料，請先執行 python main.py fetch --all")
         return None, messages
 
     end = max(pd.to_datetime(p["date"]).max() for p in prices.values())
     start = end - pd.DateOffset(months=int(months or cfg["months"]))
+    membership = load_membership()
+    wanted = list(stock_ids)
+    subset_note = None
+    if membership is not None and not subset:
+        # 歷史模式：期間內曾經入選的都要載入，包括現在清單已經沒有的舊成分股
+        hist = members_during(membership, start, end)
+        for sid in hist:
+            if sid not in prices:
+                load_stock(sid)
+        wanted = list(dict.fromkeys(wanted + hist))
+    elif subset:
+        subset_note = f"只回測你指定的 {len(wanted)} 檔，結果只代表這幾檔，不是完整的歷史股票池"
+    targets = {sid: p for sid, p in prices.items() if sid in wanted and sid != bench_id or sid in stock_ids}
     market = load("market_index", "TAIEX")
     rep = run_signal_backtest(
         targets, start, end,
         chips=chips,
         market=market if market is not None and not market.empty else None,
-        dividends=divs if div_table_ok else None,
+        dividends=divs if state["div_ok"] else None,
         benchmark_price=prices.get(bench_id),
         etf_ids=[s for s in prices if is_etf(s)],
-        membership=load_membership(),
+        membership=membership,
         cfg=cfg,
-        splits=splits if split_table_ok else None,
+        splits=splits if state["split_ok"] else None,
+        subset_note=subset_note,
     )
     return rep, messages
 
