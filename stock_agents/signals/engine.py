@@ -312,7 +312,8 @@ def compute_signal(
         if cfg is not None and "market_filter" in cfg:
             mcfg = {**mcfg, **cfg["market_filter"]}
         if mcfg["enabled"]:
-            apply_market_filter(sig, market_regime(market_df, as_of, mcfg))
+            apply_market_filter(sig, market_regime(market_df, as_of, mcfg),
+                                pause_when_unavailable=bool(mcfg.get("pause_when_unavailable")))
     return sig
 
 
