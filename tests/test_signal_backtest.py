@@ -477,6 +477,75 @@ def test_backtest_signals_cli(temp_db, capsys, monkeypatch):
     assert "無法公平比較" in out          # 沒抓配息資料
 
 
+# ---------------------------------------------------------------- 歷史股票池（dots 在 #17 的複查、Slack 12/26 第 8 點）
+
+def membership_csv(tmp_path, text):
+    f = tmp_path / "members.csv"
+    f.write_text(text, encoding="utf-8")
+    return f
+
+
+def setup_history(temp_db, monkeypatch, tmp_path, csv_text, skip=()):
+    from stock_agents.config import CONFIG
+    from stock_agents.db import database
+
+    prices = universe()                         # 1101、1102、1103、0050，2024-01-02 起 420 天
+    for sid, p in prices.items():
+        if sid not in skip:
+            database.save_dataframe(p, "daily_price", sid)
+    f = membership_csv(tmp_path, csv_text)
+    monkeypatch.setitem(CONFIG, "universe", {**(CONFIG.get("universe") or {}), "membership_file": str(f)})
+    monkeypatch.setitem(CONFIG, "backtest_signals", {"months": 12})
+    return prices
+
+
+def test_history_mode_loads_old_members(temp_db, monkeypatch, tmp_path):
+    # 1101 前半段在名單、1102 後半段在名單；今天的清單只剩 1102，1101 前半段仍要被評估
+    setup_history(temp_db, monkeypatch, tmp_path,
+                  "stock_id,start,end\n1101,2023-01-01,2025-01-31\n1102,2025-02-01,\n")
+    rep, _ = sb.backtest_from_db(["1102"], 12)
+    assert "1101" in rep.universe
+    early = [l for l in rep.in_sample.signal_log if l.stock_id == "1101"]
+    late = [l for l in rep.out_sample.signal_log if l.stock_id == "1101"]
+    assert early and not late
+    assert not rep.exploratory
+
+
+def test_header_only_membership_stays_exploratory(temp_db, monkeypatch, tmp_path):
+    setup_history(temp_db, monkeypatch, tmp_path, "stock_id,start,end\n")
+    rep, _ = sb.backtest_from_db(["1101", "1102"], 12)
+    assert rep.exploratory and not rep.decision_ready
+    assert any("成分名單是空的" in n for n in rep.notes)
+
+
+def test_member_without_prices_stays_exploratory(temp_db, monkeypatch, tmp_path):
+    setup_history(temp_db, monkeypatch, tmp_path,
+                  "stock_id,start,end\n1101,2023-01-01,\n1103,2023-01-01,\n", skip=("1103",))
+    rep, msgs = sb.backtest_from_db(["1101"], 12)
+    assert rep.exploratory and not rep.decision_ready
+    assert any("缺行情：1103" in n for n in rep.notes)
+    assert "贏過" not in rep.headline
+
+
+def test_subset_backtest_is_labelled(temp_db, monkeypatch, tmp_path):
+    setup_history(temp_db, monkeypatch, tmp_path, "stock_id,start,end\n1101,2023-01-01,\n1102,2023-01-01,\n")
+    rep, _ = sb.backtest_from_db(["1101"], 12, subset=True)
+    assert rep.universe == ["1101"]
+    assert rep.exploratory and any("只回測你指定的 1 檔" in n for n in rep.notes)
+
+
+def test_membership_coverage_checks():
+    from stock_agents.universe import membership_coverage
+
+    prices = universe()
+    m = pd.DataFrame({"stock_id": ["1101"], "start": pd.to_datetime(["2023-01-01"]), "end": [pd.NaT]})
+    assert membership_coverage(m, prices, "2024-06-01", "2025-06-01") == []
+    late = m.assign(start=pd.to_datetime(["2025-01-01"]))
+    assert any("才開始" in p for p in membership_coverage(late, prices, "2024-06-01", "2025-06-01"))
+    short = {"1101": prices["1101"].iloc[:100]}
+    assert any("行情不完整" in p for p in membership_coverage(m, short, "2024-06-01", "2025-06-01"))
+    assert membership_coverage(None, prices, "2024-06-01", "2025-06-01") == ["沒有歷史成分名單"]
+
 # ---------------------------------------------------------------- dots 合併後複查（12/22、Slack 12/26 第 5–7 點）
 
 class BuyOn(AlwaysBuy):

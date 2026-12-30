@@ -166,11 +166,11 @@ def cmd_backtest(stock_id: str, strategy_name: str, months: int, freq: int | Non
     print(metrics.format_report(result))
 
 
-def cmd_backtest_signals(stock_ids: list[str], months: int | None) -> None:
+def cmd_backtest_signals(stock_ids: list[str], months: int | None, subset: bool = False) -> None:
     """訊號回測（純程式，免 LLM）：樣本內外分開，和 0050 含息比較"""
     from stock_agents.backtest.signal_backtest import backtest_from_db, format_signal_backtest
 
-    rep, messages = backtest_from_db(stock_ids, months)
+    rep, messages = backtest_from_db(stock_ids, months, subset=subset)
     for m in messages:
         print(m)
     if rep is None:
@@ -454,7 +454,7 @@ def main() -> None:
     elif args.command == "backtest-signals":
         if not args.stock_id:
             args.all = True
-        cmd_backtest_signals(resolve_targets(args), args.months)
+        cmd_backtest_signals(resolve_targets(args), args.months, subset=not args.all)
     elif args.command == "report":
         from stock_agents.universe import members
 
