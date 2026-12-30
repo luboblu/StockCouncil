@@ -36,25 +36,55 @@ class StockCard:
     holding: object = None       # portfolio.Holding（只有持股卡片）
     stop: object = None          # portfolio.StopInfo
     is_holding: bool = False
+    report_as_of: str = ""       # 整份報告最新的資料日期，用來判斷這檔的行情是不是舊的
+
+    @property
+    def stale(self) -> bool:
+        """這檔持股的行情比報告舊（其他股票有新資料、這檔沒有），或落後太多天"""
+        s = self.signal
+        if not self.is_holding:
+            return False
+        behind = bool(self.report_as_of) and str(s.date) < str(self.report_as_of)
+        return behind or any(r.startswith("資料停在") for r in (s.no_buy_reasons or []))
+
+    @property
+    def price_alert(self) -> bool:
+        return (self.stop is not None and self.stop.price is not None
+                and self.signal.close < self.stop.price)
+
+    def _reasons(self) -> list[str]:
+        out = []
+        if self.price_alert:
+            out.append("收盤跌破警戒價")
+        if self.signal.stance == "bearish":
+            out.append("目前評分偏空")
+        return out
 
     @property
     def alert(self) -> bool:
-        """持股警示：收盤低於警戒價，或狀態偏空"""
-        if not self.is_holding:
-            return False
+        """持股警示：收盤低於警戒價，或目前評分偏空；行情過期的不算本期警示"""
         return bool(self.alert_reasons)
 
     @property
     def alert_reasons(self) -> list[str]:
-        """警示原因（短詞，推播也用；不含股數、成本）"""
-        if not self.is_holding:
+        """本期有效的警示原因（短詞，推播也用；不含股數、成本）"""
+        if not self.is_holding or self.stale:
             return []
-        out = []
-        if self.stop is not None and self.stop.price is not None and self.signal.close < self.stop.price:
-            out.append("收盤跌破警戒價")
-        if self.signal.stance == "bearish":
-            out.append("訊號轉為偏空")
-        return out
+        return self._reasons()
+
+    @property
+    def old_alert_reasons(self) -> list[str]:
+        """行情過期時，舊資料曾觸發的條件（另外列，不當成本期警示）"""
+        if not self.is_holding or not self.stale:
+            return []
+        return self._reasons()
+
+
+@dataclass
+class UncheckedHolding:
+    """匯入了、但沒有行情可以檢查的持股"""
+    holding: object
+    reason: str
 
 
 @dataclass
@@ -65,6 +95,7 @@ class DailyReport:
     featured: list = field(default_factory=list)
     others: list = field(default_factory=list)
     holdings: list = field(default_factory=list)
+    unchecked: list = field(default_factory=list)     # UncheckedHolding
     dropped_for_cap: int = 0
     max_daily: int = 15
     warnings: list = field(default_factory=list)
@@ -121,7 +152,8 @@ def frequency_text(stock_id: str, backtest, min_samples: int, horizon: int = 20)
 def build_daily_report(signals: list, regime=None, backtest=None, names: Optional[dict] = None,
                        use_llm: bool = True, holdings=(), max_daily: Optional[int] = None,
                        min_samples: Optional[int] = None, stops: Optional[dict] = None,
-                       holdings_note: Optional[str] = None) -> DailyReport:
+                       holdings_note: Optional[str] = None,
+                       missing_reasons: Optional[dict] = None) -> DailyReport:
     from stock_agents.backtest.signal_backtest import backtest_config
     from stock_agents.universe import select_daily, universe_config
 
@@ -142,9 +174,14 @@ def build_daily_report(signals: list, regime=None, backtest=None, names: Optiona
         name = names.get(sig.stock_id, "") or (h.name if h is not None else "")
         return StockCard(sig, name, exp.texts[sig.stock_id], exp.sources[sig.stock_id],
                          frequency_text(sig.stock_id, backtest, ms) if with_freq else None,
-                         holding=h, stop=stops.get(sig.stock_id), is_holding=sig.stock_id in held)
+                         holding=h, stop=stops.get(sig.stock_id), is_holding=sig.stock_id in held,
+                         report_as_of=as_of)
 
     as_of = max((s.date for s in signals), default="")
+    have = {s.stock_id for s in signals}
+    reasons = missing_reasons or {}
+    unchecked = [UncheckedHolding(h, reasons.get(sid, "本機沒有這檔的 K 線"))
+                 for sid, h in held.items() if sid not in have and h is not None]
     valid = max((s.valid_until for s in signals if s.valid_until), default=None)
     if regime is None:
         market_line = "大盤：沒有資料，未套用大盤濾網"
@@ -157,6 +194,7 @@ def build_daily_report(signals: list, regime=None, backtest=None, names: Optiona
         featured=[card(s, True) for s in selection.featured],
         others=[card(s) for s in selection.others],
         holdings=[card(s) for s in selection.holdings],
+        unchecked=unchecked,
         dropped_for_cap=selection.dropped_for_cap,
         max_daily=n_max,
         warnings=build_warnings(backtest, regime, exp, len(selection.featured),
@@ -179,21 +217,41 @@ def holding_lines(c: StockCard, show_details: bool = True) -> list[str]:
     lines = [f"{title}｜{s.date} 收盤 {s.close:g}｜{s.stance_label}"]
     h = c.holding
     if show_details and h is not None:
-        cost = f"，成本 {h.cost:g}" if h.cost is not None else ""
-        lines.append(f"・持有 {h.shares:,} 股{cost}")
+        lines.append(f"・持有 {h.shares:,} 股{cost_text(h)}")
+    if c.stale:
+        lines.append(f"・⚠️ 行情停在 {s.date}，最新狀態未確認（請先更新資料）")
+        if c.old_alert_reasons:
+            lines.append(f"・{s.date} 的舊資料曾出現：{'、'.join(c.old_alert_reasons)}（不是今天的警示）")
+        lines.append(f"・理由（{s.date} 資料）：{c.reason}")
+        return lines
     stop = c.stop
     if stop is None or stop.price is None:
-        lines.append("・未設定停損（可在 config.yaml 的 portfolio.stops 設定你的警戒價）")
-    elif s.close < stop.price:
+        lines.append("・未設定警戒價（可在 config.yaml 的 portfolio.stops 設定）")
+    elif c.price_alert:
         lines.append(f"・🔔 收盤 {s.close:g} 低於{stop.label}（{s.date} 資料；依收盤確認的規則，隔天開盤出場）")
-    else:
-        lines.append(f"・{stop.label}")
-    if s.stance == "bearish":
-        lines.append("・🔔 訊號轉為偏空：短中期走勢轉弱（原因見下方理由），可以考慮減碼或出場")
-    if c.alert:
         lines.append("・明天不一定能按這個價位賣出，是否出場由你決定")
+    else:
+        lines.append(f"・{stop.label}，未觸發價格警示")
+    if s.stance == "bearish":
+        lines.append("・🔔 目前評分偏空：短中期走勢偏弱（見下方理由），要不要減碼由你決定")
     lines.append(f"・參考賣出區間：{_zone(s.sell_zone)}")
     lines.append(f"・理由：{c.reason}")
+    return lines
+
+
+def cost_text(h) -> str:
+    if getattr(h, "cost_incomplete", False):
+        return "，成本資料不完整"
+    return f"，成本 {h.cost:g}" if h.cost is not None else ""
+
+
+def unchecked_lines(u: UncheckedHolding, show_details: bool = True) -> list[str]:
+    h = u.holding
+    title = f"{h.stock_id} {h.name}".strip()
+    lines = [f"{title}｜缺行情，未檢查警戒價（{u.reason}）"]
+    if show_details:
+        lines.append(f"・持有 {h.shares:,} 股{cost_text(h)}")
+    lines.append("・沒有價格就不判斷有沒有觸發警示，請先更新這檔的資料")
     return lines
 
 
@@ -224,12 +282,14 @@ def format_report_text(rep: DailyReport, show_holding_details: bool = True) -> s
     lines += [f"⚠️ {w}" for w in rep.warnings]
     if rep.holdings_note:
         lines.append(f"（{rep.holdings_note}）")
-    if rep.holdings:
+    if rep.holdings or rep.unchecked:
         lines += ["", "【你手上的股票】"]
         if not show_holding_details:
             lines.append("  （股數與成本只在終端機或網頁顯示，不寫進日誌）")
         for c in rep.holdings:
             lines += ["  " + x for x in holding_lines(c, show_holding_details)] + [""]
+        for u in rep.unchecked:
+            lines += ["  " + x for x in unchecked_lines(u, show_holding_details)] + [""]
     lines += ["", "【有參考買點】"]
     if rep.featured:
         for c in rep.featured:
@@ -254,6 +314,9 @@ def format_telegram(rep: DailyReport) -> str:
         flagged = [f"{c.signal.stock_id}（{'、'.join(c.alert_reasons)}）" for c in rep.holdings if c.alert]
         if flagged:
             lines.append(f"🔔 持股警示：{', '.join(flagged)}，明細請看本機報告")
+    n_unchecked = len(rep.unchecked) + sum(1 for c in rep.holdings if c.stale)
+    if n_unchecked:   # 不帶代號、股數、成本
+        lines.append(f"⚠️ {n_unchecked} 檔持股因缺資料或行情過期沒有檢查，請看本機報告")
     if rep.featured:
         lines.append("有參考買點：")
         for c in rep.featured:
@@ -275,23 +338,37 @@ def collect_signals(stock_ids: list, today=None):
     from stock_agents.signals import compute_signal, market_regime
     from stock_agents.universe import is_etf
 
-    def load(table, sid):
+    reasons: dict = {}
+
+    def load(table, sid, track=False):
         try:
             return database.load_dataframe(table, sid)
-        except Exception:
+        except Exception as e:   # 讀取失敗和「確定沒有資料」要分開說
+            if track:
+                reasons[sid] = f"讀取資料庫失敗：{type(e).__name__}"
             return pd.DataFrame()
 
     if today is None:
         today = pd.Timestamp.now(tz="Asia/Taipei").tz_localize(None).normalize()
     market = load("market_index", "TAIEX")
     regime = market_regime(market, today) if not market.empty else None
-    signals, missing = [], []
+    from stock_agents.data.indicators import valid_bars
+
+    signals, missing = [], MissingList()
     for sid in stock_ids:
-        price = load("daily_price", sid)
-        if price.empty:
+        price = load("daily_price", sid, track=True)
+        if price.empty or valid_bars(price).empty:
             missing.append(sid)
+            if sid not in reasons:
+                reasons[sid] = "本機沒有這檔的 K 線" if price.empty else "只有 0 元或空白的報價"
             continue
         signals.append(compute_signal(sid, compute_indicators(price), chips_df=load("institutional_investors", sid),
                                       today=today, market_df=market if not market.empty else None,
                                       etf=is_etf(sid)))
+    missing.reasons = reasons
     return signals, regime, missing
+
+
+class MissingList(list):
+    """沒有行情的代號；.reasons 記每檔的原因（讀取失敗或確定沒有資料）"""
+    reasons: dict = {}

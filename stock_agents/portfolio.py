@@ -56,6 +56,7 @@ class Holding:
     shares: int
     cost: Optional[float] = None
     name: str = ""
+    cost_incomplete: bool = False     # 合併的列裡有缺成本的：不顯示均價
 
 
 # ---------------------------------------------------------------- 讀檔
@@ -112,6 +113,11 @@ def _number(x) -> Optional[float]:
 
 def read_export(path: Path, cfg: Optional[dict] = None) -> list[Holding]:
     """讀匯出檔；表頭可以不在第一列（會在前 15 列裡找）。股數為 0 的列略過"""
+    return read_export_full(path, cfg)[0]
+
+
+def read_export_full(path: Path, cfg: Optional[dict] = None) -> tuple[list[Holding], int]:
+    """回傳 (持股, 讀不懂的列數)。讀不懂＝有股票代號但股數讀不出來"""
     c = portfolio_config() if cfg is None else cfg
     raw = _read_raw(path)
     cols = None
@@ -126,24 +132,30 @@ def read_export(path: Path, cfg: Optional[dict] = None) -> list[Holding]:
         raise ValueError(
             f"{path.name} 找不到「股票代號」和「股數」欄位；請在 config.yaml 的 portfolio.columns 指定欄位名稱"
         )
-    out: dict[str, Holding] = {}
+    rows: dict[str, list] = {}
+    names: dict[str, str] = {}
+    bad = 0
     for _, row in raw.iloc[header_row + 1:].iterrows():
         code = re.match(r"\d{4,6}[A-Z]?", _clean(row.iloc[cols["stock_id"]]))
         shares = _number(row.iloc[cols["shares"]])
+        if code and shares is None:
+            bad += 1
+            continue
         if not code or not shares or shares <= 0:
             continue
         sid = code.group()
         cost = _number(row.iloc[cols["cost"]]) if "cost" in cols else None
-        name = _clean(row.iloc[cols["name"]]) if "name" in cols else ""
-        if sid in out:   # 同一檔分好幾列（例如現股、零股）：股數相加、成本加權
-            h = out[sid]
-            total = h.shares + int(shares)
-            if h.cost is not None and cost is not None:
-                h.cost = round((h.cost * h.shares + cost * shares) / total, 2)
-            h.shares = total
+        rows.setdefault(sid, []).append((int(shares), cost))
+        names.setdefault(sid, _clean(row.iloc[cols["name"]]) if "name" in cols else "")
+    out = []
+    for sid, rs in rows.items():   # 同一檔分好幾列（例如現股、零股）：股數相加
+        total = sum(n for n, _ in rs)
+        if all(c is not None for _, c in rs):
+            # 成本齊全才算均價：先加總「股數 × 每股成本」，最後才四捨五入，和列的順序無關
+            out.append(Holding(sid, total, round(sum(n * c for n, c in rs) / total, 2), names[sid]))
         else:
-            out[sid] = Holding(sid, int(shares), cost, name)
-    return list(out.values())
+            out.append(Holding(sid, total, None, names[sid], cost_incomplete=len(rs) > 1 or "cost" in cols))
+    return out, bad
 
 
 def load_holdings(cfg: Optional[dict] = None) -> tuple[list[Holding], Optional[str]]:
@@ -152,9 +164,17 @@ def load_holdings(cfg: Optional[dict] = None) -> tuple[list[Holding], Optional[s
     if path is None:
         return [], "沒有找到持股匯出檔（放在 portfolio/ 資料夾），報告不含持股段落"
     try:
-        return read_export(path, cfg), None
+        holdings, bad = read_export_full(path, cfg)
     except Exception as e:
         return [], f"持股匯出檔讀取失敗：{e}"
+    if bad:
+        return holdings, f"持股匯出檔有 {bad} 列讀不懂，這次先不清除舊的警戒價紀錄"
+    return holdings, None
+
+
+def snapshot_complete(holdings_note: Optional[str]) -> bool:
+    """這次匯入是不是完整可信的快照（包括確定全部賣光的空庫存）；只有完整才清掉不再持有的警戒價紀錄"""
+    return holdings_note is None
 
 
 # ---------------------------------------------------------------- 警戒價
