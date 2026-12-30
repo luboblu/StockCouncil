@@ -6,13 +6,30 @@ from __future__ import annotations
 
 import pandas as pd
 
+OHLC = ("open", "max", "min", "close")
+
+
+def valid_bars(price_df: pd.DataFrame) -> pd.DataFrame:
+    """去掉沒有有效報價的列：開高低收有任何一個是 0、負數或空值
+
+    FinMind 遇到整天沒成交的日子可能給一列 0 的報價。這種日子不能當成「以 0 元成交」，
+    要和停牌一樣當成沒有 K 線（dots 在 Slack 12/26 第 6 點）。
+    """
+    if price_df is None or price_df.empty:
+        return price_df
+    ok = pd.Series(True, index=price_df.index)
+    for c in OHLC:
+        v = pd.to_numeric(price_df[c], errors="coerce")
+        ok &= v.notna() & (v > 0)
+    return price_df[ok]
+
 
 def compute_indicators(price_df: pd.DataFrame) -> pd.DataFrame:
     """計算 MA / RSI / KD / MACD / 量能指標
 
     price_df 欄位（FinMind 格式）: date, open, max, min, close, Trading_Volume ...
     """
-    df = price_df.copy()
+    df = valid_bars(price_df).copy()
     df["date"] = pd.to_datetime(df["date"])
     df = df.sort_values("date").reset_index(drop=True)
     close = df["close"]

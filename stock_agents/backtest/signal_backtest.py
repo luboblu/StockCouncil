@@ -7,9 +7,13 @@
 - 閒置現金不計息；手續費 0.1425%（最低 20 元）、證交稅股票 0.3% / ETF 0.1%
 - 期末持股以收盤價、扣掉賣出手續費與證交稅估值（修正 A1 發現的期末權益沒扣成本）
 - 公司行動（策略和 0050 用同一個口徑）：除權息／分割日前一天收盤還持有才算
-  - 現金股利：每股現金 × 股數記成現金（不再投入）
+  - 現金股利：除息日先記成「應收」（算進權益，但不能拿來買股），有發放日的到了發放日才變成現金；
+    沒有發放日就一直是應收
   - 配股、分割、反分割：股數乘上倍數，零股以除權後參考價折成現金；
     策略部位的停損、停利價同步除以倍數（例如 0050 在 2025-06-18 一拆四：200 股 → 800 股）
+  - 分割倍數取最接近的簡單分數（188.65 ÷ 47.16 = 4.0002 → 4），差超過 0.1% 就無法公平比較；
+    配股比例用每股配股金額 ÷ 10，不用參考價比值
+  - 當天除權或分割：漲跌停用換算後的前收判斷；前一天算的買點單位不同，直接作廢並記錄原因
   - 開盤和前一天收盤差超過 15%（台股漲跌幅 10%）卻沒有任何除權息或分割紀錄
     → 視為有沒記錄的公司行動，整份回測標成「無法公平比較」，不判定有沒有贏 0050
 
@@ -21,6 +25,8 @@
   隔天開盤出場，開盤可能比停損價低很多；盤中跌破但收盤站回不算。買進當天也一樣
 - 停利是「盤中觸及」：最高價碰到賣出區間下緣就以 max(開盤, 下緣) 賣出
   （可以先掛限價賣單）；已經決定隔天開盤出場的部位，開盤先賣，不再算停利
+- 盤中停利賣出的錢，當天開盤買進時還不能用（開盤比盤中早）
+- 開高低收有 0 或空值的列不是報價，和停牌一樣當成沒有 K 線
 - 停利 = 進場當時的賣出區間下緣；停損在進場時固定，之後不會往下調
 - 持有的股票訊號轉為偏空 → 隔天開盤出場
 - 停牌：不假設能用最後收盤價賣掉。部位留著、佔著名額、以最後收盤價估值，現金不會增加；
@@ -41,13 +47,14 @@
 from __future__ import annotations
 
 import math
+from fractions import Fraction
 from dataclasses import dataclass, field
 from typing import Iterable, Optional
 
 import pandas as pd
 
 from stock_agents.config import CONFIG
-from stock_agents.data.indicators import compute_indicators
+from stock_agents.data.indicators import compute_indicators, valid_bars
 from stock_agents.signals.engine import FEE_RATE, compute_signal
 
 STOCK_TAX = 0.003
@@ -100,7 +107,11 @@ def _finish_actions(out: pd.DataFrame, problems: list) -> pd.DataFrame:
         problems.append(f"{int(bad.sum())} 列日期或金額無法解析")
     out = out[~bad]
     out = out[(out["cash"] > 0) | (out["stock_ratio"] > 0)]
-    res = out.groupby("date", as_index=False)[["cash", "stock_ratio"]].sum()
+    if "pay_date" not in out.columns:
+        out["pay_date"] = pd.NaT
+    out["pay_date"] = pd.to_datetime(out["pay_date"], errors="coerce")
+    res = out.groupby("date", as_index=False).agg(cash=("cash", "sum"), stock_ratio=("stock_ratio", "sum"),
+                                                  pay_date=("pay_date", "max"))
     res.attrs["problems"] = problems
     return res
 
@@ -140,23 +151,32 @@ def normalize_dividends(df: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]:
             res.attrs["problems"] = problems
             return res
         before, after = _num(df["before_price"]), _num(df["after_price"])
-        kind = df["stock_or_cache_dividend"].astype(str).str.strip()
+        # 上市寫「權／息／權息」，上櫃寫「除權／除息／除權息」（FinMind 文件；真實回傳還沒核對）
+        kind = df["stock_or_cache_dividend"].astype(str).str.strip().str.replace(r"^除", "", regex=True)
         amount = _num(df["stock_and_cache_dividend"]) if "stock_and_cache_dividend" in cols else pd.Series(float("nan"), index=df.index)
         cash = pd.Series(0.0, index=df.index)
         ratio = pd.Series(0.0, index=df.index)
         is_cash, is_stock = kind == "息", kind == "權"
         cash[is_cash] = amount[is_cash].where(amount[is_cash] > 0, before[is_cash] - after[is_cash])
-        ratio[is_stock] = before[is_stock] / after[is_stock] - 1
-        other = ~(is_cash | is_stock)
+        # 配股比例用每股配股金額 ÷ 面額 10 元；參考價比值有取整誤差，只在沒有金額時記成問題
+        has_amt = amount > 0
+        ratio[is_stock & has_amt] = amount[is_stock & has_amt] / 10
+        no_amt = is_stock & ~has_amt
+        if no_amt.any():
+            problems.append(f"配股沒有每股金額，只能用參考價推算，有取整誤差（{int(no_amt.sum())} 列）")
+        other = ~(is_cash | is_stock) | no_amt
         if other.any():
-            kinds = "、".join(sorted(set(kind[other])))
-            problems.append(f"除權息類型「{kinds}」拆不出現金與配股（{int(other.sum())} 列）")
+            if (~(is_cash | is_stock)).any():
+                kinds = "、".join(sorted(set(kind[~(is_cash | is_stock)])))
+                problems.append(f"除權息類型「{kinds}」拆不出現金與配股（{int((~(is_cash | is_stock)).sum())} 列）")
         out = pd.DataFrame({"date": df["date"], "cash": cash, "stock_ratio": ratio})[~other]
     elif {"CashExDividendTradingDate", "CashEarningsDistribution"} <= cols:
         cash = _num(df["CashEarningsDistribution"]).fillna(0)
         if "CashStatutorySurplus" in cols:
             cash = cash + _num(df["CashStatutorySurplus"]).fillna(0)
-        parts = [pd.DataFrame({"date": df["CashExDividendTradingDate"], "cash": cash, "stock_ratio": 0.0})[cash > 0]]
+        pay = df["CashDividendPaymentDate"] if "CashDividendPaymentDate" in cols else pd.NaT
+        parts = [pd.DataFrame({"date": df["CashExDividendTradingDate"], "cash": cash, "stock_ratio": 0.0,
+                               "pay_date": pay})[cash > 0]]
         if {"StockExDividendTradingDate", "StockEarningsDistribution"} <= cols:
             stock = _num(df["StockEarningsDistribution"]).fillna(0)
             if "StockStatutorySurplus" in cols:
@@ -180,31 +200,57 @@ def normalize_splits(df: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]:
     if df.empty:
         return pd.DataFrame(columns=["date", "ratio"])
     cols = set(df.columns)
+    problems: list = []
     if {"date", "ratio"} <= cols:
         out = pd.DataFrame({"date": df["date"], "ratio": _num(df["ratio"])})
     elif {"date", "before_price", "after_price"} <= cols:
-        out = pd.DataFrame({"date": df["date"], "ratio": _num(df["before_price"]) / _num(df["after_price"])})
+        raw = _num(df["before_price"]) / _num(df["after_price"])
+        exact = raw.map(exact_ratio)
+        bad = raw.notna() & exact.isna()
+        if bad.any():
+            problems.append(f"分割比例 {raw[bad].round(4).tolist()} 對不上整數比例，請用官方公告核對")
+        out = pd.DataFrame({"date": df["date"], "ratio": exact})
     else:
         return None
     out["date"] = pd.to_datetime(out["date"], errors="coerce")
     out = out.dropna()
-    return out[out["ratio"] > 0].groupby("date", as_index=False)["ratio"].prod()
+    res = out[out["ratio"] > 0].groupby("date", as_index=False)["ratio"].prod()
+    res.attrs["problems"] = problems
+    return res
+
+
+def exact_ratio(raw) -> Optional[float]:
+    """參考價推算的倍數有取整誤差（0050：188.65 ÷ 47.16 = 4.0002，公告是 4）；
+    換成分母不超過 10 的分數，誤差超過 0.1% 就回傳 None（當作無法確認）"""
+    if raw is None or not math.isfinite(raw) or raw <= 0:
+        return None
+    f = Fraction(raw).limit_denominator(10)
+    return float(f) if abs(float(f) - raw) / float(f) <= 0.001 else None
 
 
 def corporate_actions(dividends: Optional[pd.DataFrame], splits: Optional[pd.DataFrame]) -> dict:
-    """{日期: (每股現金, 股數倍數)}；同一天先發現金（按舊股數）再調整股數"""
+    """{日期: (每股現金, 股數倍數, 現金發放日或 None)}；同一天先算現金（按舊股數）再調整股數"""
     ev: dict = {}
     if dividends is not None and not dividends.empty:
         for _, r in dividends.iterrows():
             d = pd.Timestamp(r["date"])
-            c, m = ev.get(d, (0.0, 1.0))
-            ev[d] = (c + float(r["cash"]), m * (1 + float(r.get("stock_ratio", 0) or 0)))
+            c, m, pay = _event(ev.get(d))
+            p = r.get("pay_date")
+            p = pd.Timestamp(p) if p is not None and not pd.isna(p) else pay
+            ev[d] = (c + float(r["cash"]), m * (1 + float(r.get("stock_ratio", 0) or 0)), p)
     if splits is not None and not splits.empty:
         for _, r in splits.iterrows():
             d = pd.Timestamp(r["date"])
-            c, m = ev.get(d, (0.0, 1.0))
-            ev[d] = (c, m * float(r["ratio"]))
+            c, m, pay = _event(ev.get(d))
+            ev[d] = (c, m * float(r["ratio"]), pay)
     return ev
+
+
+def _event(ev) -> tuple:
+    """(現金, 倍數, 發放日)；也接受舊的 (現金, 倍數)"""
+    if not ev:
+        return 0.0, 1.0, None
+    return (ev[0], ev[1], ev[2] if len(ev) > 2 else None)
 
 
 GAP_LIMIT = 0.15     # 台股漲跌幅 10%；開盤和前一天收盤差超過 15% 又沒有公司行動紀錄，就是資料沒記到
@@ -212,7 +258,7 @@ GAP_LIMIT = 0.15     # 台股漲跌幅 10%；開盤和前一天收盤差超過 1
 
 def unexplained_gaps(price: pd.DataFrame, dates: list, events: dict) -> list:
     """回測期間內，開盤相對前一天收盤跳超過 GAP_LIMIT、卻沒有除權息／分割紀錄的日期"""
-    df = price.copy()
+    df = valid_bars(price).copy()
     df["date"] = pd.to_datetime(df["date"])
     df = df.sort_values("date").reset_index(drop=True)
     prev = df["close"].astype(float).shift(1)
@@ -281,6 +327,8 @@ class PeriodResult:
     freq_by_stock: dict = field(default_factory=dict)   # stock_id -> (樣本數, 上漲次數)
     benchmark: Optional[BenchmarkResult] = None
     suspended: list = field(default_factory=list)       # [(股票代號, 最後有成交的日期)] 停牌超過上限的部位
+    cancelled: list = field(default_factory=list)       # [(日期, 股票代號, 原因)] 作廢的買點
+    dividends_receivable: float = 0.0                    # 期末還沒發放的現金股利（算進權益，不能拿來買股）
 
     @property
     def beat_benchmark(self) -> Optional[bool]:
@@ -444,26 +492,50 @@ def simulate_period(
     if actions is None:
         actions = {sid: corporate_actions(df, None) for sid, df in (dividends or {}).items()}
     suspended: dict[str, pd.Timestamp] = {}
+    cancelled: list = []
+    receivable: list = []        # [(發放日或 None, 金額)]：除息日先記應收，發放日才變成能用的現金
+    later_cash = 0.0             # 盤中賣出的錢：今天開盤買進時還不能用
 
-    def close_trade(t: Trade, d: pd.Timestamp, price: float, reason: str):
-        nonlocal cash
+    def close_trade(t: Trade, d: pd.Timestamp, price: float, reason: str, intraday: bool = False):
+        nonlocal cash, later_cash
         etf = stocks[t.stock_id].etf
         t.exit_date, t.exit_price, t.exit_reason = str(d.date()), round(price, 2), reason
         t.proceeds = round(sell_proceeds(price, t.shares, etf, min_fee), 2)
-        cash += t.proceeds
+        if intraday:
+            later_cash += t.proceeds
+        else:
+            cash += t.proceeds
         closed.append(t)
         open_trades.pop(t.stock_id, None)
         exit_next.pop(t.stock_id, None)
 
+    def mult_on(sid, d) -> float:
+        _, m, _ = _event((actions.get(sid) or {}).get(d))
+        return m or 1.0
+
+    def adj_prev(sid, d) -> Optional[float]:
+        """今天的漲跌停要用換算後的前收：一拆四當天前收 200 → 50"""
+        p = stocks[sid].prev_close(d)
+        return None if p is None else p / mult_on(sid, d)
+
     for d in dates:
+        # ---- 0. 到了發放日的現金股利變成能用的現金
+        still = []
+        for pay, amt in receivable:
+            if pay is not None and pay <= d:
+                cash += amt
+            else:
+                still.append((pay, amt))
+        receivable = still
+
         # ---- 1. 除權息、分割：前一天收盤持有才算
         for sid, t in open_trades.items():
             ev = (actions.get(sid) or {}).get(d)
             if not ev:
                 continue
-            cash_ps, mult = ev
+            cash_ps, mult, pay = _event(ev)
             if cash_ps:
-                cash += cash_ps * t.shares
+                receivable.append((pay, cash_ps * t.shares))   # 沒有發放日就一直是應收，不拿來買股
                 t.dividends += cash_ps * t.shares
             if mult and mult != 1:
                 _, prev = stocks[sid].last_close_before(d - pd.Timedelta(days=1))
@@ -488,14 +560,14 @@ def simulate_period(
                         and len([x for x in dates if last_d < x <= d]) >= int(cfg["max_suspend_days"])):
                     suspended[sid] = last_d
                 continue
-            lock = _locked(bar, s.prev_close(d))
+            lock = _locked(bar, adj_prev(sid, d))
             if lock == "down":
                 continue          # 跌停鎖死賣不掉
             o, h = float(bar["open"]), float(bar["max"])
             if sid in exit_next:
                 close_trade(t, d, o, exit_next[sid])
             elif h >= t.target:
-                close_trade(t, d, max(o, t.target), "碰到參考賣出區間，停利")
+                close_trade(t, d, max(o, t.target), "碰到參考賣出區間，停利", intraday=True)
 
         # ---- 3. 昨天挑出的買點，今天開盤試買
         for sig in pending:
@@ -503,8 +575,11 @@ def simulate_period(
             if sid in open_trades or len(open_trades) >= max_pos:
                 continue
             s = stocks[sid]
+            if mult_on(sid, d) != 1:
+                cancelled.append((str(d.date()), sid, "今天除權或分割，前一天算的買進區間單位不同，買點作廢"))
+                continue
             bar = s.bar(d)
-            if bar is None or _locked(bar, s.prev_close(d)) == "up":
+            if bar is None or _locked(bar, adj_prev(sid, d)) == "up":
                 continue
             o = float(bar["open"])
             lo, hi = sig.buy_zone
@@ -521,6 +596,8 @@ def simulate_period(
             t = Trade(sid, str(d.date()), round(o, 2), shares, sig.stop_loss, sig.sell_zone[0], cost=round(cost, 2))
             open_trades[sid] = t
         pending = []
+        cash += later_cash
+        later_cash = 0.0
 
         # ---- 4. 收盤確認停損：收盤低於停損價，隔天開盤出場（和每日卡片、持股警戒同一個規則）
         for sid, t in open_trades.items():
@@ -546,7 +623,7 @@ def simulate_period(
             pending = list(selection.featured)
 
         # ---- 6. 收盤權益
-        value = cash
+        value = cash + sum(a for _, a in receivable)
         for sid, t in open_trades.items():
             _, c = stocks[sid].last_close_before(d)
             value += t.shares * c
@@ -554,7 +631,7 @@ def simulate_period(
         last_equity = value
 
     # ---- 期末：持股以收盤價扣出場成本估值
-    final = cash
+    final = cash + sum(a for _, a in receivable)
     for sid, t in open_trades.items():
         _, c = stocks[sid].last_close_before(period_end)
         final += sell_proceeds(c, t.shares, stocks[sid].etf, min_fee)
@@ -604,6 +681,8 @@ def simulate_period(
         freq_up_pct=pct,
         freq_by_stock={k: tuple(v) for k, v in by_stock.items()},
         suspended=[(sid, str(ld.date())) for sid, ld in suspended.items()],
+        cancelled=cancelled,
+        dividends_receivable=round(sum(a for _, a in receivable), 0),
     )
 
 
@@ -611,7 +690,7 @@ def simulate_benchmark(price: pd.DataFrame, dates: list, cfg: dict,
                        dividends: Optional[pd.DataFrame], stock_id: str = "0050",
                        splits: Optional[pd.DataFrame] = None) -> Optional[BenchmarkResult]:
     """0050 買進持有：第一天開盤全部買進（整股），除息入帳現金、分割調整股數，期末扣出場成本"""
-    df = price.copy()
+    df = valid_bars(price).copy()       # 沒有報價（0 元）的日子不算
     df["date"] = pd.to_datetime(df["date"])
     df = df[(df["date"] >= dates[0]) & (df["date"] <= dates[-1])].sort_values("date")
     if df.empty:
@@ -630,7 +709,7 @@ def simulate_benchmark(price: pd.DataFrame, dates: list, cfg: dict,
     for _, row in df.iterrows():
         ev = events.get(row["date"]) if row["date"] != df["date"].iloc[0] else None
         if ev:
-            cash_ps, mult = ev
+            cash_ps, mult, _ = _event(ev)
             if cash_ps:
                 cash += cash_ps * shares
                 divs += cash_ps * shares
@@ -718,6 +797,11 @@ def run_signal_backtest(
     if bad_split:
         comparable = False
         comp_notes.append(f"分割資料格式認不得：{', '.join(bad_split)}")
+    for sid, df in norm_splits.items():
+        probs = df.attrs.get("problems") if df is not None else None
+        if probs:
+            comparable = False
+            comp_notes.append(f"{sid} 分割資料有問題（{'；'.join(probs)}）")
     actions = {sid: corporate_actions((norm_divs or {}).get(sid), norm_splits.get(sid))
                for sid in set(stocks) | {bench_id}}
     gap_prices = {sid: s for sid, s in prices.items() if sid in stocks}
