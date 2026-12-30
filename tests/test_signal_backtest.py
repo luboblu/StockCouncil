@@ -244,7 +244,10 @@ def test_dividend_result_invalid_rows_are_reported():
     no_type = sb.normalize_dividends(pd.DataFrame({"date": ["2025-07-18"], "before_price": [190.0],
                                                    "after_price": [189.0]}))
     assert no_type.empty and any("類型" in p for p in no_type.attrs["problems"])
-    bad = sb.normalize_dividends(result_rows("權", "x", 100.0, 1.0))
+    no_amt = sb.normalize_dividends(result_rows("權", 110.0, 100.0, "x"))
+    assert no_amt.empty and any("沒有每股金額" in p for p in no_amt.attrs["problems"])
+    bad_date = result_rows("息", 190.0, 189.0, 1.0).assign(date=["不是日期"])
+    bad = sb.normalize_dividends(bad_date)
     assert bad.empty and any("無法解析" in p for p in bad.attrs["problems"])
 
 
@@ -472,3 +475,110 @@ def test_backtest_signals_cli(temp_db, capsys, monkeypatch):
     out = capsys.readouterr().out
     assert out.startswith("探索性結果，不判定策略是否勝過 0050：樣本外")
     assert "無法公平比較" in out          # 沒抓配息資料
+
+
+# ---------------------------------------------------------------- dots 合併後複查（12/22、Slack 12/26 第 5–7 點）
+
+class BuyOn(AlwaysBuy):
+    """只在指定的第幾天有買點"""
+
+    def __init__(self, sid, price, days):
+        super().__init__(sid, price, None, etf=False)
+        self.days = {self.ind["date"].iloc[i] for i in days}
+
+    def signal(self, d, market, cfg):
+        if d in self.days:
+            return super().signal(d, market, cfg)
+        return Signal(self.stock_id, str(d.date()), 100.0, "neutral", score=0)
+
+
+def test_split_ratio_uses_exact_fraction():
+    sp = sb.normalize_splits(pd.DataFrame({"date": ["2025-06-18"], "before_price": [188.65], "after_price": [47.16]}))
+    assert sp["ratio"].iloc[0] == 4.0
+    assert int(5000 * sp["ratio"].iloc[0]) == 20000        # 用 4.0002 會變 20,001
+    odd = sb.normalize_splits(pd.DataFrame({"date": ["2025-06-18"], "before_price": [100.0], "after_price": [29.7]}))
+    assert odd.empty and odd.attrs["problems"]
+
+
+def test_unexact_split_makes_report_not_comparable():
+    prices = universe()
+    sp = {"0050": pd.DataFrame({"date": ["2025-03-03"], "before_price": [100.0], "after_price": [29.7]})}
+    rep = full_run(prices, splits=sp)
+    assert not rep.comparable and any("分割資料有問題" in n for n in rep.comparability_notes)
+
+
+def test_stock_dividend_ratio_uses_amount_not_prices():
+    res = sb.normalize_dividends(result_rows("權", 110.0, 100.03, 1.0))   # 參考價取整，比值 0.0997
+    assert res["stock_ratio"].tolist() == [0.1]
+
+
+def test_otc_dividend_type_names():
+    assert sb.normalize_dividends(result_rows("除息", 50.0, 49.0, 1.0))["cash"].tolist() == [1.0]
+    assert sb.normalize_dividends(result_rows("除權", 55.0, 50.0, 0.5))["stock_ratio"].tolist() == [0.05]
+    mixed = sb.normalize_dividends(result_rows("除權息", 55.0, 49.0, 1.5))
+    assert mixed.empty and mixed.attrs["problems"]
+
+
+def test_zero_price_rows_are_not_quotes():
+    from stock_agents.data.indicators import valid_bars
+
+    df = bars([FLAT, (0, 0, 0, 0), FLAT])
+    assert len(valid_bars(df)) == 2
+
+
+def test_zero_price_day_does_not_trade_or_stop_out():
+    held = StubStock(bars([FLAT, (98, 101, 97, 100), (0, 0, 0, 0), (100, 101, 99, 100), FLAT]), stop=95)
+    other = sb._Stock("2222", bars([FLAT] * 5, stock_id="2222"), None, etf=False)
+    dates = list(other.ind["date"])
+    r = sb.simulate_period({"1111": held, "2222": other}, dates, "test", CFG)
+    t = r.trades[0]
+    assert t.exit_date is None                       # 沒有在 0 元成交、也沒有被當成跌破停損
+    assert min(r.equity["equity"]) > 900_000         # 估值用最後一個有效收盤，不是 0
+
+
+def test_split_day_uses_adjusted_prev_close_for_limit():
+    # 已排定隔天開盤出場；分割日一價 25（前收 100、一拆四 → 換算前收 25）：不能當成跌停鎖死
+    rows = [FLAT, (98, 101, 97, 100), FLAT, (25, 25, 25, 25), (25, 25.2, 24.8, 25)]
+    stock = StubStock(bars(rows), bearish_days=(2,))
+    dates = list(stock.ind["date"])
+    r = sb.simulate_period({"1111": stock}, dates, "test", CFG, actions={"1111": {dates[3]: (0.0, 4.0)}})
+    t = r.trades[0]
+    assert t.exit_date == str(dates[3].date()) and t.exit_price == 25
+    # 換算後真的跌停鎖死（25 → 22.5 一價）：照樣賣不掉
+    rows[3] = (22.5, 22.5, 22.5, 22.5)
+    stock = StubStock(bars(rows), bearish_days=(2,))
+    r = sb.simulate_period({"1111": stock}, dates, "test", CFG, actions={"1111": {dates[3]: (0.0, 4.0)}})
+    assert r.trades[0].exit_date == str(dates[4].date())
+
+
+def test_buy_signal_cancelled_across_split():
+    rows = [FLAT, (24.5, 25.2, 24.4, 25), (25, 25.2, 24.8, 25)]
+    stock = StubStock(bars(rows))                     # 第 0 天買進區間 95–100
+    dates = list(stock.ind["date"])
+    r = sb.simulate_period({"1111": stock}, dates, "test", CFG, actions={"1111": {dates[1]: (0.0, 4.0)}})
+    assert r.trades == []
+    assert r.cancelled and "作廢" in r.cancelled[0][2]
+
+
+def test_intraday_sale_cash_not_used_for_same_day_open_buy():
+    # 1111 第 2 天盤中碰到停利 120 才賣掉；2222 前一天的買點在第 2 天開盤就要錢：不能用盤中才拿到的錢
+    a = StubStock(bars([FLAT, (98, 101, 97, 100), (100, 125, 99, 110), FLAT]))
+    b = BuyOn("2222", bars([FLAT] * 4, stock_id="2222"), days=(1,))
+    dates = list(b.ind["date"])
+    r = sb.simulate_period({"1111": a, "2222": b}, dates, "test", CFG)
+    assert [t.stock_id for t in r.trades] == ["1111"]
+    assert r.trades[0].exit_reason.startswith("碰到參考賣出區間")
+
+
+def test_cash_dividend_is_receivable_until_paid():
+    rows = [FLAT, (98, 101, 97, 100), FLAT, FLAT, FLAT]
+    stock = StubStock(bars(rows))
+    dates = list(stock.ind["date"])
+    unpaid = sb.simulate_period({"1111": stock}, dates, "test", CFG, actions={"1111": {dates[2]: (2.0, 1.0)}})
+    t = unpaid.trades[0]
+    assert unpaid.dividends_receivable == round(2.0 * t.shares)       # 沒有發放日：期末仍是應收
+    stock = StubStock(bars(rows))
+    paid = sb.simulate_period({"1111": stock}, dates, "test", CFG,
+                              actions={"1111": {dates[2]: (2.0, 1.0, dates[3])}})
+    assert paid.dividends_receivable == 0
+    assert paid.final_equity == unpaid.final_equity                 # 權益一樣，只是能不能拿來買股不同
